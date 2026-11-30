@@ -1,6 +1,8 @@
 """Memory: what one alignment takes, and running regions in parallel within a memory budget.
 
-realign and qc work on regions in worker processes, and each worker runs abPOA once per alignment.
+realign and qc work on regions in worker processes, and each worker runs abPOA for its region's
+alignments: realign once for those to the centre that are unbanded, which then takes the memory of the
+largest of them, once for its insertions', and once for each other alignment, and qc once per alignment.
 Before a region starts, each estimates from its package the most memory the region can take
 (realign.peak_bytes, qc.peak_bytes), and `run_within` starts regions in order while the estimates of
 the regions running, the next one's included, stay within a budget: by default half the machine's

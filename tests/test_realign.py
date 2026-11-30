@@ -336,9 +336,9 @@ class TestRun(unittest.TestCase):
             self.assertEqual(pl['seconds'], math.ceil(sum(each)))
             # with two workers and room for both, R0 and R1 together, then BIG and R2
             pl2 = realign.plan(pk, jobs=2, max_memory=4)
-            self.assertEqual(pl2['seconds'], math.ceil(memory.schedule_seconds([realign.peak_bytes(p) for p in pkgs],
-                                                                                each, 2, 4 * memory.GB)))
-            self.assertLess(pl2['seconds'], pl['seconds'])
+            together = memory.schedule_seconds([realign.peak_bytes(p) for p in pkgs], each, 2, 4 * memory.GB)
+            self.assertEqual(pl2['seconds'], math.ceil(together))
+            self.assertLess(together, sum(each))
             self.assertGreaterEqual(pl['need_gb'] * memory.GB, realign.peak_bytes(big))
             self.assertEqual(realign.run(pk, out, jobs=2, max_memory=pl['need_gb'])['realigned'], {'ok': 4})
             # with max_cells 30,000, BIG's pair is banded, and even abPOA's own band, 3,010 rows of 81 cells,

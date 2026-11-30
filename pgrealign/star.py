@@ -194,15 +194,23 @@ def read_fasta_rows(path):
     return out
 
 
+LIST_PATH = 1000        # abPOA reads each line of its list of files (-l) into 1024 bytes
+
+
 class Abpoa:
-    """The default aligner: the abpoa program, run once per alignment.
+    """The default aligner: the abpoa program.
 
     Use it as a context manager, which owns a temporary directory. Calling it with a list of sequences
     returns their global multiple alignment, one upper-case row per sequence in input order:
     `abpoa -m 0 -r 1 <scores>`, with `-b -1` (no band) unless `banded` is true. abPOA's adaptive band
     then applies, 10 cells plus 1% of the sequence's length either side (`default_band`) if `banded` is
     True, and `banded` cells either side if it is a number (`-b <banded> -f 0`). With `seeded` too,
-    abPOA aligns between the minimizers the sequences share (`-S`), its own band within each window."""
+    abPOA aligns between the minimizers the sequences share (`-S`), its own band within each window.
+
+    `many` makes several such alignments in one run of the program (`abpoa -l`), which gives each the rows
+    it would have on its own. abPOA keeps its matrices from one alignment to the next, so the run takes
+    the memory of its largest alignment once, where a run per alignment maps it, and has the kernel clear
+    it, every time: on Linux that was most of the time of a region's alignments."""
 
     def __init__(self, exe='abpoa', scores=SCORES, workdir=None):
         self.exe, self.scores, self.workdir = exe, scores, workdir
@@ -228,14 +236,35 @@ class Abpoa:
         return self.scores.flags() + ['-b', str(int(banded)), '-f', '0']
 
     def __call__(self, seqs, banded=False, seeded=False):
-        fa, out = os.path.join(self.dir, 'in.fa'), os.path.join(self.dir, 'out.fa')
-        with open(fa, 'w') as f:
-            for i, s in enumerate(seqs):
-                f.write('>s%d\n%s\n' % (i, s))
-        flags = self.flags(seqs, banded, seeded)
+        return self.many([seqs], banded, seeded)[0]
+
+    def many(self, groups, banded=False, seeded=False):
+        """The alignment of each of `groups`, lists of sequences, as calling this with it would return it,
+        all from one run of abPOA, which is given them largest first, so that it maps its matrices once. In
+        a directory whose path is too long for abPOA's list of files, a run each."""
+        groups = list(groups)
+        if not groups:
+            return []
+        fas = [os.path.join(self.dir, 'in.%d.fa' % g) for g in range(len(groups))]
+        if len(groups) > 1 and max(map(len, fas)) >= LIST_PATH:
+            return [self.many([seqs], banded, seeded)[0] for seqs in groups]
+        for fa, (g, seqs) in zip(fas, enumerate(groups)):
+            with open(fa, 'w') as f:
+                for i, s in enumerate(seqs):
+                    f.write('>s%d_%d\n%s\n' % (g, i, s))
+        if len(fas) == 1:
+            source = fas
+        else:
+            # by the cells of a group's first alignment, its second sequence to its first
+            cells = [len(seqs[0]) * len(seqs[1]) if len(seqs) > 1 else 0 for seqs in groups]
+            source = ['-l', os.path.join(self.dir, 'in.list')]
+            with open(source[1], 'w') as f:
+                f.write(''.join(fas[g] + '\n' for g in sorted(range(len(groups)), key=lambda g: -cells[g])))
+        out = os.path.join(self.dir, 'out.fa')
+        flags = self.flags(groups[0], banded, seeded)
         try:
             with open(out, 'w') as o:
-                subprocess.run([self.exe, '-m', '0', '-r', '1', *flags, fa], stdout=o,
+                subprocess.run([self.exe, '-m', '0', '-r', '1', *flags, *source], stdout=o,
                                stderr=subprocess.PIPE, check=True)
         except subprocess.CalledProcessError as e:
             err = (e.stderr or b'').decode(errors='replace').strip()
@@ -244,10 +273,22 @@ class Abpoa:
             failed = ReservationRefused if 'posix_memalign fail' in err or 'mmap fail' in err else AlignerFailed
             raise failed('abPOA exited with %d: %s' % (e.returncode, err[-300:]))
         rows = read_fasta_rows(out)
+        n = sum(len(seqs) for seqs in groups)
         try:
-            return [rows['s%d' % i].upper() for i in range(len(seqs))]
+            if len(rows) != n:
+                raise KeyError
+            return [[rows['s%d_%d' % (g, i)].upper() for i in range(len(seqs))] for g, seqs in enumerate(groups)]
         except KeyError:
-            raise AlignerFailed('abPOA returned %d rows for %d sequences' % (len(rows), len(seqs)))
+            raise AlignerFailed('abPOA returned %d rows for %d sequences' % (len(rows), n))
+
+
+def align_many(align, groups, banded=False):
+    """The alignment of each of `groups`, lists of sequences, by the aligner `align`: in one run if it has a
+    `many`, as Abpoa has, and otherwise one call each."""
+    many = getattr(align, 'many', None)
+    if many is not None:
+        return many(groups, banded=banded) if groups else []
+    return [align(seqs, banded=True) if banded else align(seqs) for seqs in groups]
 
 
 # ----------------------------------------------------------------------------- centre
@@ -506,17 +547,17 @@ def star_merge(centre, pairs, align):
     for d in ins.values():
         for q, s in d.items():
             byslot[q].add(s)
-    slot_rows, slot_alignments = {}, 0
+    slot_rows, aligned = {}, {}
     for q, strs in byslot.items():
         if len(strs) == 1:
             s = next(iter(strs))
             slot_rows[q] = (len(s), {s: s})
-            continue
-        recs = sorted(strs, key=lambda x: (-len(x), x))
-        got = align(recs, banded=True)
+        else:
+            aligned[q] = sorted(strs, key=lambda x: (-len(x), x))
+    slot_alignments = len(aligned)
+    for (q, recs), got in zip(aligned.items(), align_many(align, list(aligned.values()), banded=True)):
         al = dict(zip(recs, got))
         slot_rows[q] = (len(al[recs[0]]), al)
-        slot_alignments += 1
     out = {}
     for k in pairs:
         parts = []
@@ -639,13 +680,19 @@ def star_msa(alleles, fragments=(), align=None, centre=None, k=K, max_cells=None
             unplaced.append(fid)
     big = set() if max_cells is None else {m for m in names + unplaced if seq[m] != cseq and seq[m] and cseq
                                            and len(cseq) * len(seq[m]) > max_cells}
+    # the alignments to the centre that are run unbanded, each distinct sequence's once, in one run of the aligner
+    unbanded = list(dict.fromkeys(seq[m] for m in names + unplaced
+                                  if m not in big and seq[m] and cseq and seq[m] != cseq))
+    aligned = dict(zip(unbanded, align_many(align, [[cseq, s] for s in unbanded])))
     pairs, seeded, refined = collections.OrderedDict(), 0, 0
     for m in names + unplaced:
         if m in big:
             pairs[m], kept, better = long_pair(cseq, seq[m], align, max_cells, scores)
             seeded, refined = seeded + kept, refined + better
+        elif seq[m] in aligned:
+            pairs[m] = _pair(cseq, seq[m], aligned[seq[m]])
         else:
-            pairs[m] = align_pair(cseq, seq[m], align)
+            pairs[m] = align_pair(cseq, seq[m], align)      # the centre's own sequence, or an empty one
     rows, slot_alignments = star_merge(cseq, pairs, align)
     for fid, side in exact:
         rows[fid] = place_fragment(orig[fid], side, found, rows)

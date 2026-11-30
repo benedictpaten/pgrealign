@@ -127,6 +127,25 @@ class TestStarMSAInputs(unittest.TestCase):
         m = star.star_msa([('a', 'ACGT' * 10, 2), ('b', 'ACGT' * 20, 1)], align=al, centre='a')
         self.assertEqual((m.banded_pairs, al.calls), (0, [(2, False, False)]))
 
+    def test_alignments_to_the_centre_share_a_run(self):
+        class Batching(FakeAligner):
+            def many(self, groups, banded=False, seeded=False):
+                self.calls.append(('many', len(groups), banded))
+                w = max(len(s) for seqs in groups for s in seqs)
+                return [[s + '-' * (w - len(s)) for s in seqs] for seqs in groups]
+        alleles = [('a', 'ACGT' * 10, 2), ('b', 'ACGT' * 20, 1), ('c', 'ACGA' * 2, 1), ('d', '', 1), ('e', 'ACGA' * 15, 1)]
+        # 'f' and 'g' are no part of an allele, so they are aligned to the centre, and spell the same, so only once
+        fragments = [('f', 'TTTTT', 'internal'), ('g', 'TTTTT', 'internal')]
+        al = Batching()
+        m = star.star_msa(alleles, fragments, align=al, centre='a')
+        # b, c, e and the fragments' sequence to the centre; then the one slot that b and e both insert in
+        self.assertEqual(al.calls, [('many', 4, False), ('many', 1, True)])
+        self.assertEqual(m.rows['f'], m.rows['g'])
+        # an aligner with no `many` is called once for each, and gives the same rows
+        al = FakeAligner()
+        self.assertEqual(star.star_msa(alleles, fragments, align=al, centre='a').rows, m.rows)
+        self.assertEqual(al.calls, [(2, False, False)] * 4 + [(2, True, False)])
+
     def test_centre_and_weight_zero(self):
         al = FakeAligner()
         alleles = [('a', 'ACGTACGTAC' * 3, 0), ('b', 'ACGTACGTAC' * 4, 0), ('c', 'TTTTGGGGCC' * 3, 1)]
@@ -185,6 +204,36 @@ class TestStarMSA(unittest.TestCase):
         self.assertEqual((m.fragments_exact, m.fragments_aligned), (2, 0))
         # the fragment lies inside a2, the only allele long enough to hold it
         self.assertTrue(all(f == '-' or f == a for f, a in zip(m.rows['f1'], m.rows['a2'])))
+
+    def test_many(self):
+        rng = random.Random(7)
+        def mutated(x):
+            out = []
+            for c in x:
+                r = rng.random()
+                if r < 0.03:
+                    continue
+                out.append(rng.choice('ACGT') if r < 0.06 else c)
+                if r > 0.97:
+                    out.append(rng.choice('ACGT') * rng.randint(1, 30))
+            return ''.join(out)
+        base = ''.join(rng.choice('ACGT') for _ in range(700))
+        # groups of two and three sequences, of lengths from 60 to 700 and in no order of size
+        groups = [[base[:n], mutated(base[:n])] + ([mutated(base[:n])] if n % 3 == 0 else [])
+                  for n in (300, 60, 700, 451, 120, 699)]
+        with star.Abpoa() as align:
+            for banded in (False, True):
+                one_each = [align(seqs, banded=banded) for seqs in groups]
+                self.assertEqual(align.many(groups, banded=banded), one_each)
+                # where the directory's path is too long for abPOA's list, a run each
+                limit, star.LIST_PATH = star.LIST_PATH, 1
+                try:
+                    self.assertEqual(align.many(groups, banded=banded), one_each)
+                finally:
+                    star.LIST_PATH = limit
+            self.assertEqual(align.many([]), [])
+            for seqs, rows in zip(groups, one_each):
+                self.assertEqual([r.replace('-', '') for r in rows], seqs)
 
     def test_slot_insertions_are_aligned_to_each_other(self):
         unit = 'ACGTTGCAAGT'

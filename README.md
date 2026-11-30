@@ -157,7 +157,10 @@ for name, row in msa.rows.items():                      # one gapped row per all
 - Every row has the same length and, once its `-` gaps are removed, spells its input upper-cased.
 - `align` is an `Abpoa` inside its `with` block, which runs abpoa with the method's scores, or any
   callable `align(seqs, banded=False, seeded=False)` that returns a global alignment of `seqs`, one
-  row per sequence in order. Pass the aligner's scores as `scores`.
+  row per sequence in order. Pass the aligner's scores as `scores`. If the aligner also has a
+  `many(groups, banded=False)`, as `Abpoa` has, `star_msa` gives it a region's alignments to the centre
+  together, and its insertions' together, and takes each group's rows in order: abpoa then runs once
+  for them all, which is several times faster than a run each.
 - `star_msa` asks for `banded=True` when it aligns to each other the distinct insertions that fall
   between the same two centre bases. With `max_cells`, it aligns a pair whose dynamic-programming
   matrix, the product of the two lengths, would exceed it twice, with `banded` the band's margin in

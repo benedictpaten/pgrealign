@@ -88,10 +88,12 @@ MIN_SHARE = 0.5
 # of one core). docs/method.md calibrates them.
 MAX_ALIGNMENT = 7
 MAX_WORK = 200_000_000_000
-# `seconds`: a region's time, estimated from its work. On the 30-way HPRC graph, chrY and chr21 ran in 63% and 84% of
-# these estimates in all, and no region estimated at 10 s or more in more than 1.75 times its own.
-CELLS_PER_SECOND = 50_000_000
-REGION_SECONDS = 0.25
+# `seconds`: a region's time, estimated from its work. On the 30-way HPRC graph, with a region's alignments sharing
+# abPOA runs (star.Abpoa.many), chr21 and chrY ran in 45% and 75% of these estimates in all, and no region estimated at
+# 10 s or more in more than 1.7 times its own. chrY is the slow end: half its time is in pairs too large to align
+# unbanded, which run one at a time as before, where a twelfth of the genome's is.
+CELLS_PER_SECOND = 60_000_000
+REGION_SECONDS = 0.1
 # With a limit, the medoid is the centre where more than MAX_EXCESS of the haplotypes' bases lie beyond the reference
 # allele's length, as where most haplotypes carry an expansion the reference lacks: around the reference, that sequence is
 # all inserted and aligned only slot by slot, which leaves much of it unaligned and the graph larger. On the 30-way HPRC

@@ -445,7 +445,12 @@ to a power of two, which the abPOA that cactus builds maps so that only what it 
 chains the minimizers the sequences share and aligns between them, window by window. The aligner is
 told, for each alignment, whether a band is wanted, how wide, and whether to seed: alignments to the
 centre are unbanded unless too large, when they are aligned both with a band and seeded, and
-alignments of inserted sequences to one another are banded, as the sections below say.
+alignments of inserted sequences to one another are banded, as the sections below say. A region's
+unbanded alignments to the centre are made in one run of abPOA (`abpoa -l`), and so are its
+insertions': each comes out as it would from a run of its own, but abPOA keeps its matrices from one
+alignment to the next, where a run each maps them, and has the kernel clear them, every time. On
+Linux that was most of realign's time: on three regions of the 30-way HPRC graph's chr21, of 28, 12
+and 8 alignments, one run took 0.06, 1.3 and 6.0 s where a run each took 0.21, 3.4 and 13.5 s.
 
 abPOA is given A, C, G, T and N only. Every sequence is upper-cased first, and any other character is
 given to abPOA as N and restored in the returned rows. Every row is checked to spell its member's
@@ -793,9 +798,10 @@ Run time follows the work. On the 7,288 regions of chrX in the HPRC graph realig
 took a second or more, the logarithms of the two correlate at 0.90, and the 160 that took a minute
 or more ran at 3, 6 and 9 × 10^7 cells a second (the 10th, 50th and 90th percentiles), so the
 default `--max-work`, 2 × 10^11 cells, is about an hour of one core. `--plan` estimates a region's
-time as a quarter of a second plus its work at 5 × 10^7 cells a second (`realign.seconds`): chrY and
-chr21 of the 30-way graph ran in 63% and 84% of their regions' estimates in all, and no region
-estimated at 10 s or more in more than 1.75 times its own.
+time as a tenth of a second plus its work at 6 × 10^7 cells a second (`realign.seconds`): chr21 and
+chrY of the 30-way graph ran in 45% and 75% of their regions' estimates in all, and no region
+estimated at 10 s or more in more than 1.7 times its own. chrY is the slow end, with half its time in
+pairs too large to align unbanded, which do not share a run of abPOA; a twelfth of the genome's is.
 
 Of the 1,123,110 regions extract made `ok` in the HPRC graph on CHM13, the defaults leave 340
 `too_big`: 206 for an alignment over 7 times `--max-cells` cells, 117 for their work and 17 for their
