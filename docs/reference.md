@@ -244,7 +244,8 @@ as `trfind` does.
 ### arrays
 
 `arrays` lists a reference's long tandem arrays of one monomer, such as the alpha-satellite arrays of
-its centromeres, as a BED of targets. They are megabases long where most of a catalogue's entries are
+its centromeres, as a BED of targets: by default only their higher-order repeats, where a unit of
+several monomers is copied nearly exactly. They are megabases long where most of a catalogue's entries are
 under a kilobase, and suit an aligner made for them, so they are targets of their own and not part of
 the catalogue. It reads `--reference`, FASTA files, plain or gzipped, as `catalog` does, and works on
 N files at once with `-j N`.
@@ -254,6 +255,12 @@ N files at once with `-j N`.
   array. Raise it to join an array across a longer insertion, such as a transposon.
 - `--min-length`: the shortest array to report, in bp.
 - `--min-share`: the least share of an array's windows that must repeat at the monomer's period.
+- `--hor-identity`: an array is cut down to its higher-order repeats, the stretches whose 1 kb windows
+  each match a copy of themselves, 1.5 monomers to 8,000 bp before or after, in at least this share
+  of their bases. Such windows within `--gap` of each other are one array, and it is reported when
+  they come to `--min-length` themselves. Its ends are then moved out, over the windows that match a
+  copy in 70% of their bases and 3 kb more, within the array it was cut from. With 0 every array is
+  reported whole, monomeric ones too.
 - `--contigs`: a comma-separated list of contig names, or `all`, the default.
 - `--trfind`: a trfind binary built elsewhere, as for `catalog`.
 
@@ -261,7 +268,8 @@ trfind proposes the arrays, as its repeats of up to 8,000 bp whose period is abo
 monomers: a higher-order repeat array comes out at the period of its unit. That alone is not specific,
 since a satellite of a short unit recurs near every multiple of the monomer too, so `arrays` tests
 each on windows of its sequence, 1 kb every 10 kb, and keeps it when at least `--min-share` of them
-repeat at one monomer or two and at nothing shorter ([method](method.md#arrays)).
+repeat at one monomer or two and at nothing shorter. It then looks in every 1 kb window of what it
+kept for a copy at `--hor-identity` ([method](method.md#arrays)).
 
 It writes a BED of chrom, start, end and id to `-o`, gzipped when the name ends in `.gz`, in the
 order of the files and, within one, of the contigs and their coordinates. An id is
@@ -270,8 +278,10 @@ empty file. `regions` and `run` read it as any BED of targets
 ([format](#target-beds-and-the-catalogue)).
 
 The summary holds the number of `arrays`, their total length in `bp`, `by_array` (each array's
-`chrom`, `start`, `end` and `id`, the number of `windows` tested and the `share` of them that repeat
-at the monomer's period), and `trfind`, as `catalog`'s does. The manifest holds each input's MD5.
+`chrom`, `start`, `end` and `id`, the number of `windows` tested for the monomer's period, in the
+candidate it was cut from, and the `share` of them that have it, and `hor`, the share of the array's
+own bases in windows that are higher-order repeats, null with `--hor-identity 0`), and `trfind`, as
+`catalog`'s does. The manifest holds each input's MD5.
 
 ### prepare
 

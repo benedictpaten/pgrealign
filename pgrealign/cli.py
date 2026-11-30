@@ -40,10 +40,11 @@ def cmd_arrays(a):
     started = time.time()
     contigs = None if a.contigs == 'all' else a.contigs.split(',')
     summary = catalog.build_arrays(a.out, a.reference, monomer=a.monomer, min_length=a.min_length, gap=a.gap,
-                                   min_share=a.min_share, contigs=contigs, jobs=a.jobs, trfind=a.trfind)
+                                   min_share=a.min_share, hor_identity=a.hor_identity, contigs=contigs,
+                                   jobs=a.jobs, trfind=a.trfind)
     provenance.write_manifest(a.out, 'arrays', {'reference_%d' % i: f for i, f in enumerate(a.reference)},
                               {'monomer': a.monomer, 'min_length': a.min_length, 'gap': a.gap,
-                               'min_share': a.min_share, 'contigs': contigs},
+                               'min_share': a.min_share, 'hor_identity': a.hor_identity, 'contigs': contigs},
                               extra={'summary': summary}, started=started, checksums=True)
     _print(summary)
 
@@ -247,6 +248,7 @@ def cmd_project(a):
 
 def main(argv=None):
     from .catalog import ARRAY_MIN_SHARE as catalog_min_share
+    from .catalog import ARRAY_HOR_IDENTITY as catalog_hor_identity
     from .memory import default_gb
     from .prepare import DROP_SAMPLES
     from .realign import CENTRES, MAX_ALIGNMENT, MAX_CELLS, MAX_EXCESS, MAX_WORK, MIN_SHARE
@@ -304,6 +306,10 @@ def main(argv=None):
                    help='stretches of an array at most this many bp apart are one array [20000]')
     c.add_argument('--min-share', type=float, default=catalog_min_share,
                    help="least share of an array's windows with the monomer's period [%g]" % catalog_min_share)
+    c.add_argument('--hor-identity', type=float, default=catalog_hor_identity,
+                   help="keep only an array's higher-order repeats: its stretches that match a copy of "
+                        "themselves, 1.5 monomers or more away, in at least this share of bases; 0 keeps "
+                        "every array whole [%g]" % catalog_hor_identity)
     c.add_argument('--contigs', default='all', help="comma-separated contigs, or 'all' [all]")
     c.add_argument('-j', '--jobs', type=int, default=1, help='FASTA files worked on at once [1]')
     c.add_argument('--trfind', metavar='BINARY',

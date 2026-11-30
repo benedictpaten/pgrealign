@@ -246,7 +246,7 @@ name, and otherwise `<name>_<chrom>_<start>`, or `R_<chrom>_<start>` without a n
 `arrays` lists a reference's long tandem arrays of one monomer, such as the alpha satellite of a
 centromere, whose monomer is 171 bp ([reference.md](reference.md#arrays)). Such an array is megabases
 long, far beyond what `realign` aligns, and is a target for an aligner made for it; `arrays` writes
-them as a BED of their own.
+them as a BED of their own. By default it writes only their higher-order repeats (steps 4 and 5).
 
 1. Candidates. trfind runs for periods from 0.9 monomers to 8,000 bp. It chains the 10-mers that
    recur at about the same distance, so a higher-order repeat array, whose unit of several monomers
@@ -263,14 +263,64 @@ them as a BED of their own.
    bases. The window passes when that is one monomer, or two, as where the monomers alternate between
    two types, to within 2.5%. A short satellite's window matches as well at its own unit, so it
    fails. A candidate is an array when at least `--min-share` of its windows pass.
+4. Higher-order repeats. In a higher-order repeat a unit of several monomers is copied nearly
+   exactly, while its monomers differ from their neighbours; in a monomeric array the monomers
+   resemble each other and none is a copy of another. So, unless `--hor-identity` is 0, an array is
+   cut into windows of 1 kb, with one more at its end when they leave a remainder, and a window is a
+   higher-order repeat when
+   - its base period is the monomer's, as in step 3, and
+   - it has a copy: the sequence some distance before or after it, from 1.5 monomers to 8,000 bp,
+     equals it in at least `--hor-identity` of its bases, compared base by base with no gaps.
 
-trfind's own identity and refined period cannot make this test. They compare the whole repeat with
-itself at one offset, which the first indel breaks, so they are low for a long array.
+   The distances tried are those that the window's 12-mers propose. One 12-mer every 25 bp is
+   searched for within that range on either side, each occurrence is a vote for its distance, and
+   the 8 distances with the most votes, two at least, are compared. Looking both ways lets the last
+   unit of an array find the one before it. Such windows within `--gap` bp of each other are one
+   stretch, from the first's start to the last's end, and a stretch is reported, in place of the
+   array, when its windows that are higher-order repeats come to `--min-length` bp: a short
+   higher-order repeat is not made an array by the monomers between it and the next.
+5. The ends. The copies at the ends of a higher-order repeat have diverged more than those inside
+   it, so a stretch ends short of the repeat. A region made from it would then have an anchor inside
+   the repeat, where haplotypes are aligned to the reference only here and there, and those that are
+   not aligned at the anchor are left out of the region. So each stretch is extended at both ends:
+   first over the windows next to it that have the monomer's base period and a copy in at least 70%
+   of their bases, up to the first that does not; then by 3 kb more, since the last copies can match
+   no better than the monomers beyond them. Both stay within the array of step 3, and go no further
+   than half way to the next stretch.
 
-On CHM13 v2.0, against its cenSat annotation, `arrays` finds 68 arrays, 82.4 Mb in all: 34 mostly
-higher-order alpha satellite and 34 mostly monomeric, with 58% to 100% of each one's windows passing,
-and none of another satellite. They hold all 26 of the active arrays, whole but for 2.4% of one,
-which a 74 kb gap splits.
+trfind's own identity and refined period cannot make these tests. They compare the whole repeat with
+itself at one offset, which the first indel breaks, so they are low for a long array. Nor is its
+chained period the unit's: chr1's active array comes out at 340 bp, two monomers.
+
+The copy is what separates the two kinds. Over 1 kb windows of CHM13 v2.0's alpha-satellite arrays,
+one every 2 kb, the best match at any distance from 1.5 monomers to 8,000 bp on is 0.9 or more in 92%
+of the windows that its cenSat annotation calls active higher-order repeats (median 1.00), 86% of
+its other higher-order repeats' (0.99), and 1% of its monomeric alpha satellite's (0.60) and of its
+diverged higher-order repeats' (0.67). A window of a higher-order repeat fails where an indel
+separates it from its copies, or something else is inserted, which is what `--gap` bridges.
+
+On CHM13 v2.0, `arrays` finds 39 arrays, 70.1 Mb in all, in 9 minutes with `-j 4`. By the cenSat
+annotation, 62.2 Mb of that is active higher-order repeats, 7.6 Mb other higher-order repeats, and
+0.3 Mb anything else. All 26 active arrays are found, with 99.8% of their bases; 12 of the 39 hold
+no active higher-order repeat. Where another higher-order repeat adjoins an active array, the array
+takes it in, up to 560 kb at one end. chr4's second active array comes out as two, 110 kb apart,
+and chr8's starts 25 kb inside the annotation's, whose first copies match nothing at 70%.
+
+Of the other ends of the active arrays, 30 lie within 10 kb of the annotation's: 21 are outside it by
+more than 0.5 kb, 2.5 kb at the median and 7.5 kb at most, 8 are within 0.5 kb, and one is 1.6 kb
+inside, chr13's start, where the array of step 3 itself starts. Without step 5, 19 of these ends are
+inside the annotation's by more than 0.5 kb, by up to 8.1 kb. The identity of step 5 is the one at
+which the windows at an end pass as often as those further in: over the ends that no other
+higher-order repeat adjoins, 34% of the annotation's last windows have a copy at 0.9 against 84% of
+those 10 kb in, and 88% against 94% at 0.7; of the first windows outside, 0 and 28%. The copy does
+not find every end: in the last 1.5 kb of chr21's active array, the first window matches a copy in
+59% of its bases, no better than the diverged repeats beyond the array, and with an anchor there, 18
+of 420 haplotypes of a 464-haplotype graph, aligned to the reference only from 0.03 to 0.8 kb
+further on, were left out. Hence the 3 kb.
+
+With `--hor-identity 0` there are 68 arrays, 82.4 Mb: 34 mostly higher-order alpha satellite and 34
+mostly monomeric, with 58% to 100% of each one's windows passing step 3, and none of another
+satellite.
 
 ## Preparing a contig
 

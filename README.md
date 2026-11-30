@@ -106,7 +106,7 @@ picks. Only a region that is `ok` at all three is replaced; every other region k
 | stage | what it does |
 |---|---|
 | `catalog` | builds a reference's tandem-repeat catalogue from its RepeatMasker annotation, its FASTA, or both; `--trf` runs TRF on the FASTA as RepeatMasker would, for a reference with no annotation, and `--strf` runs pgrealign's reimplementation of it instead |
-| `arrays` | lists a reference's long tandem arrays of one monomer, such as the alpha-satellite arrays of its centromeres, from its FASTA, as a BED of targets |
+| `arrays` | lists a reference's long tandem arrays of one monomer, such as the alpha-satellite arrays of its centromeres, from its FASTA, as a BED of targets: by default their higher-order repeats alone |
 | `prepare` | cuts one contig's component, the connected part of the graph that holds its reference walk, out of a whole-genome GBZ, with its snarls and the reference walk's node positions, and by default drops the gref_CHM13 cover ([Known gaps](#known-gaps)); with `--graph`, writes the snarls and positions of a graph that is already the contig's, such as a Minigraph-Cactus chromosome `.vg` |
 | `regions` | places each target between two anchor nodes, and merges regions that would interfere |
 | `extract` | reads the contig's walks once, and writes the alleles and fragments of each `ok` region as a package |
