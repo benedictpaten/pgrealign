@@ -371,6 +371,40 @@ class TestReplace(unittest.TestCase):
                     self.assertTrue(res['ok'], res)
                     self.assertEqual(res['paths'], len(TRIM_WALKS))
 
+    def test_trim_shared(self):
+        # the flanks that most haplotypes share stay on their nodes, and each array is replaced between them
+        from unittest import mock
+        from test_extract import TRIM_S, TRIM_WALKS, TRIM_TUNING, trim_fixture
+        for name, kw in (('runs', {}), ('cores', {'trim_margin': 400})):
+            with self.subTest(name=name):
+                d = os.path.join(self.d, name)
+                os.makedirs(d)
+                with mock.patch.multiple(extract, **TRIM_TUNING):
+                    g, region, bed = trim_fixture(d)
+                    x = os.path.join(d, 'x')
+                    extract.extract(g, [region], x, exit_edges=True, ref_dir=d, keep_fragments=True,
+                                    allow_inversions=True, trim_shared=0.5, shared_gap=100,
+                                    **(dict(kw, trim_targets=bed) if kw else {}))
+                pkg = next(extract.read_packages(os.path.join(x, 'packages.jsonl.gz')))
+                msas = os.path.join(d, 'msas.jsonl.gz')
+                with gzip.open(msas, 'wt') as f:
+                    f.write(json.dumps(naive_msa(pkg)) + '\n')
+                out = os.path.join(d, 'out.gfa')
+                st = replace.replace(g, x, msas, out, id_start=100, id_mode='reuse')
+                self.assertEqual((st['nodes_removed'], st['nodes_kept']), (3, 0))
+                seq1, walks1 = self.check_roundtrip(g, out)
+                self.assert_edges_once(out)
+                self.assertEqual({n: seq1[n] for n in (3, 5, 9, 10, 11)}, {n: TRIM_S[n] for n in (3, 5, 9, 10, 11)})
+                self.assertEqual(walks1['h5#1'], [('>', n) for n in (1, 2, 3, 5, 6, 7)])
+                self.assertEqual(walks1['CHM13#0'][:3] + walks1['CHM13#0'][-3:], [('>', n) for n in (1, 2, 3, 5, 6, 7)])
+                self.assertEqual(walks1['h4#1'][:3] + walks1['h4#1'][-3:], [('<', n) for n in (7, 6, 5, 3, 2, 1)])
+                if shutil.which('vg'):
+                    gbz = os.path.join(d, 'out.gbz')
+                    replace.to_gbz(out, gbz, keep_gfa=True)
+                    res = verify.verify(g, gbz)
+                    self.assertTrue(res['ok'], res)
+                    self.assertEqual(res['paths'], len(TRIM_WALKS))
+
     def test_modes(self):
         fx = Fixture(self.d, paths=PATHS)
         for mode, start in (('reuse', 1000), ('dense', None), ('dense', 500)):
