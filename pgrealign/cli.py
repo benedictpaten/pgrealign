@@ -106,15 +106,19 @@ def cmd_extract(a):
         raise SystemExit('pgrealign extract: --keep-fragments needs --exit-edges')
     if a.trim_targets and not a.keep_fragments:
         raise SystemExit('pgrealign extract: --trim-targets needs --keep-fragments')
+    if a.trim_shared is not None and not a.keep_fragments:
+        raise SystemExit('pgrealign extract: --trim-shared needs --keep-fragments')
     summary = extract.extract(a.graph, rs, a.out, vg=a.vg, threads=a.threads, ref_sample=a.ref_sample,
                               max_internal_bp=a.max_internal_bp, allow_inversions=a.allow_inversions,
                               exit_edges=a.exit_edges, ref_dir=a.ref_dir, keep_fragments=a.keep_fragments,
-                              trim_targets=a.trim_targets, trim_margin=a.trim_margin)
+                              trim_targets=a.trim_targets, trim_margin=a.trim_margin, trim_shared=a.trim_shared,
+                              shared_gap=a.shared_gap)
     provenance.write_manifest(os.path.join(a.out, 'extract'), 'extract', {'graph': a.graph, 'regions': a.regions},
                               {'ref_sample': a.ref_sample, 'max_internal_bp': a.max_internal_bp,
                                'allow_inversions': a.allow_inversions, 'exit_edges': a.exit_edges,
                                'ref_dir': a.ref_dir, 'keep_fragments': a.keep_fragments,
-                               'trim_targets': a.trim_targets, 'trim_margin': a.trim_margin},
+                               'trim_targets': a.trim_targets, 'trim_margin': a.trim_margin,
+                               'trim_shared': a.trim_shared, 'shared_gap': a.shared_gap},
                               tools=_tools(a, 'vg'), extra={'summary': summary}, started=started)
     _print(summary)
 
@@ -374,6 +378,13 @@ def main(argv=None):
                         "its nodes")
     c.add_argument('--trim-margin', type=int, default=20000,
                    help='bp of sequence kept on either side of a copy of a target, with --trim-targets [20000]')
+    c.add_argument('--trim-shared', type=float, metavar='FRACTION',
+                   help="with --keep-fragments, leave off each recorded run's ends on the nodes that at least "
+                        "this share of the region's haplotypes visit: they stay on those nodes. The graph is "
+                        "read twice")
+    c.add_argument('--shared-gap', type=int, default=1000,
+                   help="with --trim-shared, a run's end is left off through shared nodes at most this many bp "
+                        "of the run apart [1000]")
     vg_arg(c)
     c.add_argument('-t', '--threads', type=int, default=4)
     c.set_defaults(func=cmd_extract)
