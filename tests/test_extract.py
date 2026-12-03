@@ -540,5 +540,115 @@ class TestTrim(unittest.TestCase):
                          {S[3] + S[4] + S[5], S[3] + S[8] + S[5], S[3] + S[12] + S[5]})
         self.assertEqual((pk['trim']['cores_in_fragments'], pk['trim']['at_end']), (0, 2))
 
+
+class TestShared(unittest.TestCase):
+    """Shared ends, on the trimming graph: nodes 3 and 5, the flanks, are in the runs of five of its six
+    haplotypes, and every array in one."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        p = mock.patch.multiple(extract, **TRIM_TUNING)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_shared_cut(self):
+        toks = [('>', str(n)) for n in range(1, 8)]
+        seq = {1: 'A' * 10, 2: 'A' * 5, 3: 'A' * 10, 4: 'A' * 100, 5: 'A' * 10, 6: 'A' * 3, 7: 'A' * 10}
+        cut = lambda shared, gap: extract.shared_cut(toks, 0, 7, shared, seq, gap)
+        # through the shared nodes at most gap bp apart, from each end: 2 (5 bp) and 6 (3 bp) lie between them
+        self.assertEqual(cut({1, 3, 5, 7}, 5), (3, 4))
+        self.assertEqual(cut({1, 3, 5, 7}, 4), (1, 4))
+        self.assertEqual(cut({1, 3, 5, 7}, 2), (1, 6))
+        # the first node off them within the gap is left off only with a shared node after it
+        self.assertEqual(cut({3, 5}, 5), (0, 7))
+        self.assertEqual(cut({3, 5}, 15), (3, 4))
+        self.assertEqual(cut(set(), 1000), (0, 7))
+        # shared from end to end, or with nothing longer than the gap between: nothing is left
+        self.assertEqual(cut({1, 2, 3, 4, 5, 6, 7}, 0), (7, 7))
+        self.assertEqual(cut({1, 3, 5, 7}, 100), (7, 7))
+        self.assertEqual(extract.shared_cut(toks, 2, 5, {3, 5}, seq, 0), (3, 4))
+
+    def test_needs_keep_fragments(self):
+        g, region, _ = trim_fixture(self.d)
+        with self.assertRaisesRegex(ValueError, 'keep_fragments'):
+            extract.extract(g, [region], os.path.join(self.d, 'x'), exit_edges=True, ref_dir=self.d, trim_shared=0.5)
+
+    def test_shared_nodes(self):
+        g, region, _ = trim_fixture(self.d)
+        index = prepare.read_ref_index(os.path.join(self.d, 'chrT.ref.tsv.gz'))
+        anchor_of = {'2': [('X', 'L')], '6': [('X', 'R')], '3': [('X', 'i')], '4': [('X', 'i')], '5': [('X', 'i')]}
+        shared, haps = extract.shared_nodes(g, {'X': region}, anchor_of, {'chrT': index}, 0.5)
+        self.assertEqual((shared, haps), ({'X': {3, 5}}, {'X': 6}))
+        # the array of the reference is in one haplotype's run, and the flanks in five
+        self.assertEqual(extract.shared_nodes(g, {'X': region}, anchor_of, {'chrT': index}, 0.9)[0], {'X': set()})
+        self.assertEqual(extract.shared_nodes(g, {'X': region}, anchor_of, {'chrT': index}, 0.1)[0],
+                         {'X': {3, 4, 5, 8, 9, 10, 11, 12}})
+
+    def test_extract(self):
+        # the spanning runs lose their flanks, h5's run is the flanks alone and stays, as h2's and h3's do
+        g, region, _ = trim_fixture(self.d)
+        x = os.path.join(self.d, 'x')
+        s = extract.extract(g, [region], x, exit_edges=True, ref_dir=self.d, keep_fragments=True,
+                            allow_inversions=True, trim_shared=0.5, shared_gap=100)
+        S = TRIM_S
+        self.assertEqual(s['shared'], {'cut_runs': 3, 'cut_bp': 3 * 600, 'all_shared': 1})
+        pk = next(extract.read_packages(os.path.join(x, 'packages.jsonl.gz')))
+        self.assertEqual({a['seq']: a['weight'] for a in pk['alleles']}, {S[4]: 1, S[8]: 1, S[12]: 1})
+        self.assertEqual(pk['shared'], {'cut_runs': 3, 'cut_bp': 1800, 'all_shared': 1, 'share': 0.5, 'gap': 100,
+                                        'haplotypes': 6, 'nodes': 2})
+        self.assertEqual((pk['n_runs'], pk['kept_fragments']), ({'spanning': 3}, 3))
+        with gzip.open(os.path.join(x, 'interiors.tsv.gz'), 'rt') as f:
+            rows = [l.rstrip('\n').split('\t') for l in f if not l.startswith('#')]
+        self.assertEqual(rows, [['X', '4,8,12', '']])
+        with gzip.open(os.path.join(x, 'occurrences.tsv.gz'), 'rt') as f:
+            occ = {l.split('\t')[0]: l.rstrip('\n').split('\t')[2:] for l in f if not l.startswith('#')}
+        self.assertEqual(occ, {'CHM13#0#chrT#0': ['spanning', '+', '3', '4', 'a1', '>3', '>5'],
+                               'h1#1#chrT#0': ['spanning', '+', '3', '4', 'a2', '>3', '>5'],
+                               'h4#1#chrT#0': ['spanning', '-', '3', '4', 'a3', '<5', '<3']})
+        # without it, the flanks are in every allele
+        extract.extract(g, [region], os.path.join(self.d, 'y'), exit_edges=True, ref_dir=self.d,
+                        keep_fragments=True, allow_inversions=True)
+        pk = next(extract.read_packages(os.path.join(self.d, 'y', 'packages.jsonl.gz')))
+        self.assertEqual({a['seq'] for a in pk['alleles']},
+                         {S[3] + S[4] + S[5], S[3] + S[8] + S[5], S[3] + S[12] + S[5], S[3] + S[5]})
+        self.assertNotIn('shared', pk)
+        # a share that no node reaches leaves every run as it was
+        s = extract.extract(g, [region], os.path.join(self.d, 'z'), exit_edges=True, ref_dir=self.d,
+                            keep_fragments=True, allow_inversions=True, trim_shared=0.9, shared_gap=100)
+        self.assertEqual(s['shared'], {'cut_runs': 0, 'cut_bp': 0, 'all_shared': 0})
+
+    def test_with_trim_targets(self):
+        # a margin that takes the flanks into each core, and shared ends that leave them off again: h2's
+        # core, at its walk's start, and h3's, at its end, are not recorded either way
+        g, region, bed = trim_fixture(self.d)
+        S = TRIM_S
+        x = os.path.join(self.d, 'x')
+        s = extract.extract(g, [region], x, exit_edges=True, ref_dir=self.d, keep_fragments=True,
+                            allow_inversions=True, trim_targets=bed, trim_margin=400, trim_shared=0.5, shared_gap=100)
+        pk = next(extract.read_packages(os.path.join(x, 'packages.jsonl.gz')))
+        self.assertEqual({a['seq'] for a in pk['alleles']}, {S[4], S[8], S[12]})
+        self.assertEqual(s['shared'], {'cut_runs': 3, 'cut_bp': 1800, 'all_shared': 0})
+        self.assertEqual((pk['trim']['cores'], pk['trim']['at_end'], pk['trim']['trimmed_bp']), (3, 2, 1800))
+        with gzip.open(os.path.join(x, 'cores.tsv.gz'), 'rt') as f:
+            cores = {l.split('\t')[0]: l.rstrip('\n').split('\t')[1:] for l in f if not l.startswith('#')}
+        self.assertEqual(cores['CHM13#0#chrT#0'], ['X', 'X', 'spanning', 'core', '+', '3', '4', 'chrT',
+                                                   '370', '970', '370', '970'])
+        # an array that half the haplotypes share is left off whole: its core is 'shared'
+        walks = TRIM_WALKS + [('h6', '1', '>1>2>3>4>5>6>7'), ('h7', '1', '>1>2>3>4>5>6>7')]
+        d = os.path.join(self.d, 'w')
+        os.makedirs(d)
+        g, region, bed = trim_fixture(d, walks=walks)
+        x = os.path.join(d, 'x')
+        s = extract.extract(g, [region], x, exit_edges=True, ref_dir=d, keep_fragments=True,
+                            allow_inversions=True, trim_targets=bed, trim_margin=0, trim_shared=0.375, shared_gap=100)
+        pk = next(extract.read_packages(os.path.join(x, 'packages.jsonl.gz')))
+        self.assertEqual({a['seq'] for a in pk['alleles']}, {S[8], S[10], S[12]})
+        self.assertEqual((s['shared']['all_shared'], pk['trim']['cores'], pk['ref']), (3, 3, None))
+        with gzip.open(os.path.join(x, 'cores.tsv.gz'), 'rt') as f:
+            cores = {l.split('\t')[0]: l.rstrip('\n').split('\t')[1:] for l in f if not l.startswith('#')}
+        self.assertEqual(cores['h6#1#chrT#0'][2:5], ['spanning', 'shared', '.'])
+
+
 if __name__ == '__main__':
     unittest.main()

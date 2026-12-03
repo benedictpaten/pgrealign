@@ -95,6 +95,22 @@ Everything else stays on its nodes, as a fragment does: the rest of a run with a
 without one. So a fragment that holds a whole copy of a target, such as a contig that begins between
 the target and its anchor, is realigned too.
 
+**Shared ends** (`trim_shared`, with keep_fragments). A run's ends can lie on nodes that most of the
+haplotypes share: sequence the graph already aligns between them, as at the edge of a target or in the
+margin around it. Realigning it in groups (centrolign's, say) would give each group its own copy, and
+take apart what haplotypes of different groups shared. With trim_shared, a fraction, those ends stay on
+their nodes:
+- A first pass over the graph counts, for each node, the walks with a run of the region that visits it.
+  A node is shared when at least `trim_shared` of the region's haplotypes do: the distinct sample and
+  haplotype pairs with a run in it.
+- From each end of a recorded run (a core, with trim_targets; otherwise a spanning run), steps are left
+  off through the last one on a shared node that is reached without more than `shared_gap` bp of the
+  run off shared nodes. So each haplotype is cut where it leaves the shared nodes itself, and a variant
+  of up to shared_gap between two of them is left off with them.
+- A run that is on shared nodes from end to end is not recorded, and stays on its nodes whole.
+What is left off stays on its nodes, as a fragment does, and replace links the new allele to the steps
+on either side of it.
+
 **Status.** Each region has one:
 - `complex`: a walk's run is complex, runs visit an interior node both ways (above, unless
   `allow_inversions`), an anchor-free walk uses the interiors of more than one region or runs both ways
@@ -128,6 +144,9 @@ Outputs, in the output directory:
     not recorded as they reach a walk's end (`at_end`) or have no orientation (`no_orient`), and the bp
     of the runs with a recorded core that stay on their nodes (`trimmed_bp`). The runs without a core
     count in kept_fragments.
+  - with trim_shared, `shared`: `share` and `gap`, the region's `haplotypes` and shared `nodes`, the
+    runs with an end left off (`cut_runs`) and the bp left off them (`cut_bp`), and the runs not
+    recorded as they are shared from end to end (`all_shared`), which count in kept_fragments.
 - `occurrences.tsv.gz`: one row per run: walk, region, type, orient, the run's interior as step
   indices [first, end) in the W line, and the allele or fragment it spells; with exit edges, also the
   steps before and after the run in its walk ('.' at a walk's end), which replace links it to.
@@ -135,9 +154,10 @@ Outputs, in the output directory:
 - `interiors.tsv.gz`: region, and the ids of the nodes its runs visit. These are the nodes `replace`
   removes, except those of a third column, with exit edges, which stay.
 - with trim_targets, `cores.tsv.gz`: one row per core found, and per spanning run without one: walk,
-  region, targets, the type of the run it is in, status (`core`, `at_end`, `no_orient` or `no_core`),
-  orient, the core as step indices [first, end), contig, and in the contig's coordinates the core's
-  stretch of hits and the core.
+  region, targets, the type of the run it is in, status (`core`, `at_end`, `no_orient`, `no_core`, or
+  with trim_shared `shared`, a core on shared nodes from end to end), orient, the core as step indices
+  [first, end), contig, and in the contig's coordinates the core's stretch of hits and the core. With
+  trim_shared, a core's steps and coordinates are those left after its shared ends.
 - `summary.json`: the walks and regions read, the regions of each status, the anchor-free walks held
   whole (`internal_candidates`), the regions an anchor-free walk longer than `max_internal_bp`
   made complex (`internal_too_long`), the regions whose runs visit a node both ways (`both_ways`), and
@@ -161,6 +181,8 @@ CORE_DENSITY = 0.3      # a window is dense when at least this share of its samp
 CORE_GAP = 200000       # dense windows at most this far apart make one stretch
 CORE_ENRICHMENT = 10    # a target k-mer is at least this many times denser in the targets than outside them
 CORE_MIN_STRETCH = 100000   # in a region with several targets, a stretch at least this long is in the core
+# shared ends (shared_cut)
+SHARED_GAP = 1000       # a run's end is left off through shared nodes at most this many bp of the run apart
 
 
 class TargetKmers:
@@ -269,7 +291,7 @@ FWD, REV = 1, 2         # the ways a run visits an interior node, in the region'
 class RegionRuns:
     """Everything one region collects during the pass."""
     __slots__ = ('alleles', 'fragments', 'interior', 'complex', 'n_runs', 'ref', 'both_ways', 'allow_inversions',
-                 'exit_runs', 'kept_runs', 'kept_run_bp', 'trim')
+                 'exit_runs', 'kept_runs', 'kept_run_bp', 'trim', 'shared')
 
     def __init__(self, allow_inversions=False):
         self.ref = None         # the allele the reference sample's walk spells
@@ -284,6 +306,7 @@ class RegionRuns:
         self.kept_runs = 0      # keep_fragments: the fragment runs left on their nodes, and their bp
         self.kept_run_bp = 0
         self.trim = collections.Counter()   # trim_targets: the counts of the package's `trim`
+        self.shared = collections.Counter()     # trim_shared: the counts of the package's `shared`
 
     def visit(self, key, steps):
         """Record the interior nodes of walk `key`'s run, `steps` in the region's forward orientation. A
@@ -484,7 +507,94 @@ class RefIndex:
         return 'o' if st < r.ref_start else 'O' if st >= r.ref_end else 'i'
 
 
+def walk_hits(toks, anchor_of):
+    """{region: [(index, kind, orient)]} of the steps of a walk on the nodes of `anchor_of`."""
+    hits = collections.defaultdict(list)
+    for i, (o, n) in enumerate(toks):
+        a = anchor_of.get(n)
+        if a is not None:
+            for rid, side in a:
+                hits[rid].append((i, side, o))
+    return hits
+
+
+def region_exit_runs(toks, occ, r, ri):
+    """exit_runs_of_walk for the walk `toks` and region `r`, whose nodes it visits at `occ` (walk_hits):
+    over the walk's steps from the reference step before the first of them to the one after the last.
+    `ri` is the RefIndex of the region's contig."""
+    st = ri.start
+    lo = occ[0][0] - 1
+    while lo >= 0 and st[int(toks[lo][1])] < 0:
+        lo -= 1
+    lo = max(lo, 0)
+    hi = occ[-1][0] + 1
+    while hi < len(toks) and st[int(toks[hi][1])] < 0:
+        hi += 1
+    hi = min(hi + 1, len(toks))
+    kinds = [ri.kind(int(toks[i][1]), r) for i in range(lo, hi)]
+    return exit_runs_of_walk(toks, lo, hi, kinds)
+
+
+def shared_nodes(graph, regs, anchor_of, ref_indexes, share, vg=None, threads=4):
+    """({region: its shared nodes}, {region: its haplotypes}) from a pass over `graph` (see Shared ends):
+    the nodes that the runs of at least `share` of a region's haplotypes visit, a walk counting once for
+    a node however many of its runs visit it. `anchor_of` and `ref_indexes` are extract's, with exit
+    edges."""
+    depth = {rid: collections.Counter() for rid in regs}
+    haps = {rid: set() for rid in regs}
+    ref_of, max_id = None, 0
+    with GfaStream(graph, vg, threads) as f:
+        for line in f:
+            t = line[0]
+            if t == 'S':
+                max_id = max(max_id, int(line[2:line.index('\t', 2)]))
+                continue
+            if t != 'W':
+                continue
+            if ref_of is None:
+                ref_of = {c: RefIndex(index, max_id) for c, index in ref_indexes.items()}
+            w = parse_w(line)
+            toks = STEP.findall(w.steps)
+            for rid, occ in walk_hits(toks, anchor_of).items():
+                r = regs[rid]
+                seen = set()
+                for typ, _, a, b, _ in region_exit_runs(toks, occ, r, ref_of[r.contig]):
+                    if typ != 'complex':
+                        seen.update(int(n) for _, n in toks[a:b])
+                        haps[rid].add((w.sample, w.hap))
+                depth[rid].update(seen)
+    return ({rid: {n for n, c in depth[rid].items() if c >= share * len(haps[rid])} for rid in regs},
+            {rid: len(haps[rid]) for rid in regs})
+
+
+def shared_cut(toks, a, b, shared, seq, gap=SHARED_GAP):
+    """The steps [a2, b2) of the run [a, b) of the walk `toks` that are left once its shared ends are off
+    (see Shared ends): from each end, the steps through the last one on a node of `shared` reached without
+    more than `gap` bp of the run off those nodes are left off. a2 == b2 for a run that is shared from end
+    to end. `seq` is the node sequences."""
+    a2, off = a, 0
+    for i in range(a, b):
+        n = int(toks[i][1])
+        if n in shared:
+            a2, off = i + 1, 0
+        else:
+            off += len(seq[n])
+            if off > gap:
+                break
+    b2, off = b, 0
+    for i in range(b - 1, a2 - 1, -1):
+        n = int(toks[i][1])
+        if n in shared:
+            b2, off = i, 0
+        else:
+            off += len(seq[n])
+            if off > gap:
+                break
+    return a2, b2
+
+
 TRIM_COUNTS = ('cores', 'cores_in_fragments', 'no_core', 'at_end', 'no_orient', 'trimmed_bp')
+SHARED_COUNTS = ('cut_runs', 'cut_bp', 'all_shared')
 
 
 def target_kmers(regs, ref_indexes, seq, trim_targets, targets_of):
@@ -543,7 +653,7 @@ def ref_spell(index, starts, seq, lo, hi):
 
 def extract(graph, regions, out_dir, vg=None, threads=4, max_internal_bp=200000, ref_sample='CHM13',
             allow_inversions=False, exit_edges=False, ref_dir=None, keep_fragments=False, trim_targets=None,
-            trim_margin=20000):
+            trim_margin=20000, trim_shared=None, shared_gap=SHARED_GAP):
     """Run the pass over `graph` (a GBZ or GFA) for the `regions` (regions.Region) with status 'ok'; the
     others get no package. A package's `ref` is the allele that a walk of `ref_sample` spells. An
     anchor-free walk longer than `max_internal_bp` that uses an interior makes its region complex.
@@ -552,13 +662,18 @@ def extract(graph, regions, out_dir, vg=None, threads=4, max_internal_bp=200000,
     <contig>.ref.tsv.gz that prepare wrote in `ref_dir`. `keep_fragments`, with exit edges, records only
     the spanning runs and leaves the fragments on their nodes (see Keeping fragments). `trim_targets`, the
     targets file regions read, with keep_fragments, cuts each run down to its cores, `trim_margin` bp
-    either side of the haplotype's copy of each target (see Trimming to the targets)."""
+    either side of the haplotype's copy of each target (see Trimming to the targets). `trim_shared`, a
+    fraction, with keep_fragments, leaves off each recorded run's ends on the nodes that at least that
+    share of the region's haplotypes visit, through those at most `shared_gap` bp of the run apart (see
+    Shared ends); the graph is then read twice."""
     from .prepare import read_ref_index
     from .regions import targets_of
     if keep_fragments and not exit_edges:
         raise ValueError('keeping fragments needs exit edges')
     if trim_targets is not None and not keep_fragments:
         raise ValueError('trimming to the targets needs keep_fragments')
+    if trim_shared is not None and not keep_fragments:
+        raise ValueError('leaving off the shared ends needs keep_fragments')
     os.makedirs(out_dir, exist_ok=True)
     regs = {r.id: r for r in regions if r.status == 'ok'}
     anchor_of = collections.defaultdict(list)     # node -> [(region id, 'L'|'R')]
@@ -583,6 +698,9 @@ def extract(graph, regions, out_dir, vg=None, threads=4, max_internal_bp=200000,
                     if n != r.L and n != r.R:
                         anchor_of[str(n)].append((r.id, 'i'))
     runs = {rid: RegionRuns(allow_inversions) for rid in regs}
+    shared, n_haps = None, {}
+    if trim_shared is not None:
+        shared, n_haps = shared_nodes(graph, regs, anchor_of, ref_indexes, trim_shared, vg, threads)
     seq = {}
     tks = None            # trim_targets: region -> TargetKmers, once the node sequences are read
     cores_out = None
@@ -660,8 +778,19 @@ def extract(graph, regions, out_dir, vg=None, threads=4, max_internal_bp=200000,
                 status = 'no_orient'
             else:
                 status = 'core'
-                cores.append((first, end, strand or orient))
-            rr.trim['cores' if status == 'core' else status] += 1
+                if shared is not None:
+                    f2, e2 = shared_cut(toks, first, end, shared[rid], seq, shared_gap)
+                    if f2 >= e2:
+                        status = 'shared'
+                        rr.shared['all_shared'] += 1
+                    elif (f2, e2) != (first, end):
+                        rr.shared['cut_runs'] += 1
+                        rr.shared['cut_bp'] += off[f2 - a] - off[first - a] + off[end - a] - off[e2 - a]
+                        first, end = f2, e2
+                if status == 'core':
+                    cores.append((first, end, strand or orient))
+            if status != 'shared':
+                rr.trim['cores' if status == 'core' else status] += 1
             cores_out.write('%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%d\t%d\t%d\t%d\n' % (
                 key, rid, ','.join(sorted(ids)), typ, status, cores[-1][2] if status == 'core' else '.', first, end,
                 w.contig, base + ss, base + se, base + off[first - a], base + off[end - a]))
@@ -696,12 +825,7 @@ def extract(graph, regions, out_dir, vg=None, threads=4, max_internal_bp=200000,
             w = parse_w(line)
             toks = STEP.findall(w.steps)
             key = walk_key(w)
-            hits = collections.defaultdict(list)
-            for i, (o, n) in enumerate(toks):
-                a = anchor_of.get(n)
-                if a is not None:
-                    for rid, side in a:
-                        hits[rid].append((i, side, o))
+            hits = walk_hits(toks, anchor_of)
             if not hits:
                 if exit_edges and toks and (keep_fragments or any(on_ref(int(n)) for _, n in toks)):
                     mark_used(toks, 0, len(toks))
@@ -720,18 +844,7 @@ def extract(graph, regions, out_dir, vg=None, threads=4, max_internal_bp=200000,
                 spans = []
                 for rid, occ in hits.items():
                     r, rr = regs[rid], runs[rid]
-                    ri = ref_of[r.contig]
-                    st = ri.start
-                    lo = occ[0][0] - 1
-                    while lo >= 0 and st[int(toks[lo][1])] < 0:
-                        lo -= 1
-                    lo = max(lo, 0)
-                    hi = occ[-1][0] + 1
-                    while hi < len(toks) and st[int(toks[hi][1])] < 0:
-                        hi += 1
-                    hi = min(hi + 1, len(toks))
-                    kinds = [ri.kind(int(toks[i][1]), r) for i in range(lo, hi)]
-                    for typ, orient, a, b, ex in exit_runs_of_walk(toks, lo, hi, kinds):
+                    for typ, orient, a, b, ex in region_exit_runs(toks, occ, r, ref_of[r.contig]):
                         if typ == 'complex':
                             rr.complex.append('%s: %s' % (key, orient))
                             continue
@@ -748,6 +861,18 @@ def extract(graph, regions, out_dir, vg=None, threads=4, max_internal_bp=200000,
                             rr.kept_runs += 1
                             rr.kept_run_bp += sum(len(seq[int(n)]) for _, n in toks[a:b])
                             continue
+                        if shared is not None and a < b:
+                            a2, b2 = shared_cut(toks, a, b, shared[rid], seq, shared_gap)
+                            if a2 >= b2:
+                                # shared from end to end: it stays on its nodes
+                                rr.shared['all_shared'] += 1
+                                rr.kept_runs += 1
+                                rr.kept_run_bp += sum(len(seq[int(n)]) for _, n in toks[a:b])
+                                continue
+                            if (a2, b2) != (a, b):
+                                rr.shared['cut_runs'] += 1
+                                rr.shared['cut_bp'] += sum(len(seq[int(n)]) for _, n in toks[a:a2] + toks[b2:b])
+                                a, b = a2, b2
                         record(rr, rid, key, w, toks, typ, orient, a, b)
                         rr.exit_runs += bool(ex)
                         spans.append((a, b, rid))
@@ -852,6 +977,9 @@ def extract(graph, regions, out_dir, vg=None, threads=4, max_internal_bp=200000,
                 pkg.update({'kept_fragments': rr.kept_runs, 'kept_fragment_bp': rr.kept_run_bp})
             if trim_targets is not None:
                 pkg['trim'] = dict({k: rr.trim[k] for k in TRIM_COUNTS}, margin=trim_margin)
+            if trim_shared is not None:
+                pkg['shared'] = dict({k: rr.shared[k] for k in SHARED_COUNTS}, share=trim_shared, gap=shared_gap,
+                                     haplotypes=n_haps[rid], nodes=len(shared[rid]))
             pk.write(json.dumps(pkg, separators=(',', ':')) + '\n')
             it.write('%s\t%s%s\n' % (rid, ','.join(str(n) for n in sorted(rr.interior)),
                                       '\t' + ','.join(str(n) for n in kept) if exit_edges else ''))
@@ -864,6 +992,8 @@ def extract(graph, regions, out_dir, vg=None, threads=4, max_internal_bp=200000,
         summary['kept_fragments'] = sum(rr.kept_runs for rr in runs.values())
     if trim_targets is not None:
         summary['trim'] = {k: sum(rr.trim[k] for rr in runs.values()) for k in TRIM_COUNTS}
+    if trim_shared is not None:
+        summary['shared'] = {k: sum(rr.shared[k] for rr in runs.values()) for k in SHARED_COUNTS}
     path = os.path.join(out_dir, 'summary.json')
     with open(path + '.tmp', 'w') as f:
         json.dump(summary, f, indent=1)
