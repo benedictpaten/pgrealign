@@ -55,6 +55,11 @@ region.
 **Reading.** read_catalog reads a catalogue, which it recognises by that header line ("#chrom" and
 the columns above), or any other BED of target intervals (BED3, BED6, BED12, ...). Every region it
 reads has a unique id.
+
+**Arrays.** `arrays` (build_arrays) lists a reference's long tandem arrays of one monomer, such as a
+centromere's alpha satellite (171 bp), as a BED of targets of their own: megabases each, where a
+catalogue's entries are mostly under a kilobase, and by default only the stretches of them that are
+higher-order repeats. find_arrays gives the rules.
 """
 import collections
 import concurrent.futures
@@ -188,12 +193,8 @@ def fasta_records(path):
         yield name, ''.join(chunks)
 
 
-def _trfind_one(args):
-    """Run trfind on one FASTA file and return its Records (the motif is cut from the sequence)."""
-    binary, fasta, minp, maxp, contigs = args
-    seqs = {n: s.upper() for n, s in fasta_records(fasta) if contigs is None or n in contigs}
-    if not seqs:
-        return []
+def _trfind_lines(binary, seqs, minp, maxp):
+    """trfind's output lines, each split into its columns (c/trfind.c), for `seqs` {contig: sequence}."""
     with tempfile.NamedTemporaryFile('w', suffix='.fa', delete=False) as t:
         for n, s in seqs.items():
             t.write('>%s\n%s\n' % (n, s))
@@ -202,9 +203,17 @@ def _trfind_one(args):
         p = subprocess.run([binary, tmp, str(minp), str(maxp)], capture_output=True, text=True, check=True)
     finally:
         os.unlink(tmp)
+    return [line.split('\t') for line in p.stdout.splitlines()]
+
+
+def _trfind_one(args):
+    """Run trfind on one FASTA file and return its Records (the motif is cut from the sequence)."""
+    binary, fasta, minp, maxp, contigs = args
+    seqs = {n: s.upper() for n, s in fasta_records(fasta) if contigs is None or n in contigs}
+    if not seqs:
+        return []
     out = []
-    for line in p.stdout.splitlines():
-        x = line.split('\t')
+    for x in _trfind_lines(binary, seqs, minp, maxp):
         chrom, a, b, q = x[0], int(x[1]), int(x[2]), int(x[4])
         out.append(Record(chrom, a, b, 'VNTR' if q >= 7 else 'STR', q, seqs[chrom][a:a + q], 'trfind'))
     return out
@@ -501,3 +510,231 @@ def build(out, repeatmasker=None, fastas=(), gap=50, contigs=None, minp=7, maxp=
         summary['strf'] = {**(tool_build('strf') if strf is True else {'binary': prebuilt_tool('strf', strf)}),
                            'stages': stages}
     return summary
+
+
+# ----------------------------------------------------------------------------- arrays
+
+ARRAY_MAX_PERIOD = 8000      # the longest repeat unit trfind looks for
+ARRAY_WINDOW = 1000          # an array is tested on windows of this many bp,
+ARRAY_WINDOW_STEP = 10000    # one every this many bp,
+ARRAY_MIN_SHARE = 0.5        # and kept when at least this share of them have the monomer's period
+ARRAY_HOR_IDENTITY = 0.9     # a window is a higher-order repeat when it matches a copy this well,
+ARRAY_HOR_MIN_LAG = 1.5      # at least this many monomers away
+ARRAY_HOR_EDGE_IDENTITY = 0.7    # a stretch of such windows takes in those next to it that match a copy this well
+ARRAY_HOR_PAD = 3000         # and this many bp more of the array at each end
+ARRAY_HOR_SEED = 12          # copies are proposed by the seeds of this many bp,
+ARRAY_HOR_SEED_STEP = 25     # one every this many bp of the window, that occur again,
+ARRAY_HOR_TRIES = 8          # and this many of the distances with the most seeds are tried
+
+Array = collections.namedtuple('Array', 'chrom start end id windows share hor')
+
+
+def monomer_multiple(period, monomer):
+    """Whether `period` is about a whole number of monomers of `monomer` bp."""
+    return period >= 0.9 * monomer and abs(period - round(period / monomer) * monomer) <= 2 + 0.01 * period
+
+
+def _matches(here, seq, at, n):
+    """How many of the `n` bases of seq[at:at + n] (bytes) equal those of a window of `n` bases given as
+    the integer int.from_bytes(window, 'big'): the zero bytes of the two XORed."""
+    return (here ^ int.from_bytes(seq[at:at + n], 'big')).to_bytes(n, 'big').count(0)
+
+
+def monomer_period(period, monomer):
+    """Whether a window's base period is the monomer's, or two monomers' where the monomers alternate
+    between two types, to within 2.5%."""
+    return period is not None and any(abs(period - k * monomer) <= 0.025 * k * monomer for k in (1, 2))
+
+
+def base_period(seq, start, window, max_lag):
+    """The base period of seq[start:start + window] (bytes): the smallest lag, from 2 to `max_lag` bp, at
+    which it matches the sequence that far on about as well (within 5% of the window) as at the lag where
+    it matches best. None when the sequence ends before start + window + max_lag."""
+    if start + window + max_lag > len(seq):
+        return None
+    here = int.from_bytes(seq[start:start + window], 'big')
+    matches = [_matches(here, seq, start + lag, window) for lag in range(2, max_lag + 1)]
+    enough = max(matches) - 0.05 * window
+    return next(lag for lag, m in enumerate(matches, 2) if m >= enough)
+
+
+def copy_lag(seq, start, window, min_lag, max_lag, identity=ARRAY_HOR_IDENTITY):
+    """A distance from `min_lag` to `max_lag` bp, before (negative) or after seq[start:start + window]
+    (bytes), at which the sequence equals the window in at least `identity` of its bases; None when
+    there is none, or the window holds an N.
+
+    Not every distance is tried. Seeds of ARRAY_HOR_SEED bp, one every ARRAY_HOR_SEED_STEP bp of the
+    window, are searched for within that range, each occurrence is a vote for its distance, and the
+    ARRAY_HOR_TRIES distances with the most votes, two at least, are compared base by base. An indel
+    between the window and its copy moves the rest of the window off the copy, so a window can fail
+    where its copy is close to identical but for one."""
+    here = seq[start:start + window]
+    if len(here) < window or b'N' in here:
+        return None
+    votes = collections.Counter()
+    for off in range(0, window - ARRAY_HOR_SEED + 1, ARRAY_HOR_SEED_STEP):
+        seed, at = here[off:off + ARRAY_HOR_SEED], start + off
+        for lo, hi in ((at + min_lag, at + max_lag + ARRAY_HOR_SEED), (at - max_lag, at - min_lag + ARRAY_HOR_SEED)):
+            lo, hi = max(lo, 0), min(hi, len(seq))
+            if hi - lo < ARRAY_HOR_SEED:
+                continue
+            i = seq.find(seed, lo, hi)
+            while i >= 0:
+                votes[i - at] += 1
+                i = seq.find(seed, i + 1, hi)
+    for lag, n in votes.most_common(ARRAY_HOR_TRIES):
+        if n < 2:
+            break
+        if start + lag < 0 or start + lag + window > len(seq):
+            continue
+        if _matches(int.from_bytes(here, 'big'), seq, start + lag, window) >= identity * window:
+            return lag
+    return None
+
+
+def hor_stretches(seq, start, end, monomer, gap, identity=ARRAY_HOR_IDENTITY,
+                  edge_identity=ARRAY_HOR_EDGE_IDENTITY, pad=ARRAY_HOR_PAD):
+    """The stretches of seq[start:end] that are higher-order repeats of the monomer, in order:
+    (start, end, windows), the last the number of its windows that are such.
+
+    The interval is cut into windows of ARRAY_WINDOW bp, with one more at its end when they leave a
+    remainder. A window is a higher-order repeat when it has the monomer's base period
+    (monomer_period), as the candidate's windows were tested, and a copy (copy_lag) from
+    ARRAY_HOR_MIN_LAG monomers to ARRAY_MAX_PERIOD bp away. Such windows at most `gap` bp apart are one
+    stretch, from the first's start to the last's end.
+
+    The copies at a higher-order repeat's ends have diverged more than those inside it, so fewer of the
+    windows there have a copy that matches in `identity` of their bases, and a stretch would end short
+    of the repeat's end. So each stretch is then extended, at both ends, over the windows next to it
+    that have the monomer's base period and a copy that matches in `edge_identity` of their bases, up
+    to the first that does not or to the next stretch. The last copies can match no better than the
+    monomers beyond them, so it is extended by `pad` bp more, within the interval and no further than
+    half way to the next stretch. None of this counts among its `windows`."""
+    min_lag, max_lag = int(ARRAY_HOR_MIN_LAG * monomer), int(2 * monomer * 1.025) + 1
+    starts = list(range(start, end - ARRAY_WINDOW + 1, ARRAY_WINDOW))
+    if starts and starts[-1] + ARRAY_WINDOW < end:
+        starts.append(end - ARRAY_WINDOW)
+
+    def hor(i, identity):
+        return monomer_period(base_period(seq, i, ARRAY_WINDOW, max_lag), monomer) \
+            and copy_lag(seq, i, ARRAY_WINDOW, min_lag, ARRAY_MAX_PERIOD, identity) is not None
+    out = []    # [first window, last window, number of the windows that are higher-order repeats]
+    for k, i in enumerate(starts):
+        if not hor(i, identity):
+            continue
+        if out and i - (starts[out[-1][1]] + ARRAY_WINDOW) <= gap:
+            out[-1][1], out[-1][2] = k, out[-1][2] + 1
+        else:
+            out.append([k, k, 1])
+    if edge_identity < identity:
+        for n, x in enumerate(out):
+            first = out[n - 1][1] + 1 if n else 0
+            while x[0] > first and hor(starts[x[0] - 1], edge_identity):
+                x[0] -= 1
+            last = out[n + 1][0] - 1 if n + 1 < len(out) else len(starts) - 1
+            while x[1] < last and hor(starts[x[1] + 1], edge_identity):
+                x[1] += 1
+    cut = [(starts[a], starts[b] + ARRAY_WINDOW, k) for a, b, k in out]
+    # two stretches share what lies between them
+    mid = [start] + [(x[1] + y[0]) // 2 for x, y in zip(cut, cut[1:])] + [end]
+    return [(max(a - pad, mid[n]), min(b + pad, mid[n + 1]), k) for n, (a, b, k) in enumerate(cut)]
+
+
+def find_arrays(records, seqs, monomer, min_length, gap, min_share=ARRAY_MIN_SHARE,
+                hor_identity=ARRAY_HOR_IDENTITY):
+    """The tandem arrays of a monomer of about `monomer` bp among trfind's `records`, (contig, start,
+    end, period) with trfind's chained period, on `seqs` {contig: upper-case sequence as bytes}.
+
+    - trfind chains the 10-mers that recur at about the same distance, so a higher-order repeat array
+      comes out at the period of its repeat unit, a whole number of monomers. The records of such a
+      period (monomer_multiple) are kept, and those of a contig that overlap or lie within `gap` bp of
+      each other are one candidate. A candidate shorter than `min_length` bp is dropped.
+    - That period alone is not specific: a short satellite recurs at every multiple of its own period,
+      and so at some near every multiple of the monomer. So each candidate is tested on windows of its
+      sequence, ARRAY_WINDOW bp every ARRAY_WINDOW_STEP bp, for its base period (base_period, over
+      lags of up to two monomers): the monomer's, or two monomers' where the monomers alternate between
+      two types, to within 2.5%. A window too near the contig's end to test is left out. The candidate
+      is an array when at least `min_share` of its windows have such a base period.
+    - With `hor_identity` above 0, an array is then cut down to its higher-order repeats: the monomers
+      of one differ from their neighbours, but a unit of several is copied nearly exactly, where the
+      monomers of a monomeric array resemble each other and none is a copy of another. hor_stretches
+      gives the stretches whose windows have a copy at `hor_identity`, extended at their ends, and
+      each one with at least `min_length` bp of such windows is an array in place of the candidate:
+      a short higher-order repeat does not become an array by the monomers between it and the next.
+      With 0 the candidate is the array.
+
+    Returns the Arrays in contig and coordinate order. An id is array_<contig>_<n>, n counting the
+    contig's arrays from 1. `windows` and `share` are the candidate's windows tested for the monomer's
+    period and the share with it; `hor` is the share of the array's own bases in windows that are
+    higher-order repeats, None when `hor_identity` is 0."""
+    by_contig = collections.defaultdict(list)
+    for contig, start, end, period in records:
+        if contig in seqs and monomer_multiple(period, monomer):
+            by_contig[contig].append((start, end))
+    max_lag = int(2 * monomer * 1.025) + 1
+    arrays = []
+    for contig in sorted(by_contig, key=_contig_key):
+        merged = []
+        for start, end in sorted(by_contig[contig]):
+            if merged and start - merged[-1][1] <= gap:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        n = 0
+        for start, end in merged:
+            if end - start < min_length:
+                continue
+            periods = [base_period(seqs[contig], i, ARRAY_WINDOW, max_lag)
+                       for i in range(start, end, ARRAY_WINDOW_STEP)]
+            periods = [p for p in periods if p is not None]
+            share = sum(1 for p in periods if monomer_period(p, monomer)) / max(1, len(periods))
+            if share < min_share:
+                continue
+            kept = [(start, end, None)]
+            if hor_identity > 0:
+                kept = [(a, b, min(1.0, k * ARRAY_WINDOW / (b - a)))
+                        for a, b, k in hor_stretches(seqs[contig], start, end, monomer, gap, hor_identity)
+                        if k * ARRAY_WINDOW >= min_length]
+            for a, b, hor in kept:
+                n += 1
+                arrays.append(Array(contig, a, b, 'array_%s_%d' % (contig, n), len(periods), share, hor))
+    return arrays
+
+
+def _arrays_one(args):
+    """The Arrays of one FASTA file (find_arrays on trfind's records of it)."""
+    binary, fasta, contigs, monomer, min_length, gap, min_share, hor_identity = args
+    seqs = {n: s.upper() for n, s in fasta_records(fasta) if contigs is None or n in contigs}
+    if not seqs:
+        return []
+    records = [(x[0], int(x[1]), int(x[2]), int(x[3]))
+               for x in _trfind_lines(binary, seqs, int(0.9 * monomer), ARRAY_MAX_PERIOD)]
+    return find_arrays(records, {n: s.encode() for n, s in seqs.items()}, monomer, min_length, gap, min_share,
+                       hor_identity)
+
+
+def build_arrays(out, fastas, monomer=171, min_length=100000, gap=20000, min_share=ARRAY_MIN_SHARE,
+                 hor_identity=ARRAY_HOR_IDENTITY, contigs=None, jobs=1, trfind=None):
+    """Write the arrays of a monomer of `monomer` bp on the `fastas` (find_arrays) to `out`, a BED of
+    chrom, start, end and id in the files' order, gzipped when the name ends .gz, and empty when there
+    are none. One file per contig runs trfind on them in parallel. `trfind` is a prebuilt trfind
+    (prebuilt_tool), or None to compile one on first use (tool_binary). Returns a summary dict: the
+    number of `arrays`, their `bp`, `by_array` (each one's id, place, windows tested, the share of them
+    with the monomer's period, and `hor`, the share of its bases in higher-order repeat windows)
+    and `trfind`, as build's."""
+    if not fastas:
+        raise ValueError('no reference FASTA files to find arrays on')
+    binary = prebuilt_tool('trfind', trfind) if trfind else tool_binary('trfind')
+    contigs = set(contigs) if contigs else None
+    arrays = []
+    with concurrent.futures.ThreadPoolExecutor(max(1, jobs)) as ex:
+        for found in ex.map(_arrays_one, [(binary, f, contigs, monomer, min_length, gap, min_share, hor_identity)
+                                          for f in fastas]):
+            arrays.extend(found)
+    with _open(out, 'wt') as f:
+        for a in arrays:
+            f.write('%s\t%d\t%d\t%s\n' % (a.chrom, a.start, a.end, a.id))
+    return {'arrays': len(arrays), 'bp': sum(a.end - a.start for a in arrays),
+            'by_array': [{**a._asdict(), 'share': round(a.share, 4),
+                          'hor': None if a.hor is None else round(a.hor, 4)} for a in arrays],
+            'trfind': {'binary': binary} if trfind else tool_build('trfind')}

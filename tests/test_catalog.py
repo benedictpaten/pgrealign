@@ -1,3 +1,4 @@
+import functools
 import gzip
 import hashlib
 import os
@@ -330,6 +331,225 @@ class TestCatalog(unittest.TestCase):
             strf = catalog.run_strf([fa], jobs=2)
         self.assertEqual(len(trf), 11)
         self.assertEqual([r._replace(src='trf') for r in strf], trf)
+
+
+def mutated(seq, rate, rng):
+    return ''.join(rng.choice('ACGT'.replace(c, '')) if rng.random() < rate else c for c in seq)
+
+
+def hor_array(rng, copies, monomer=171, types=4):
+    """A higher-order repeat array: `copies` copies, each 1% diverged, of a unit of `types` monomers that
+    are each a copy of one monomer, 25% diverged."""
+    base = ''.join(rng.choice('ACGT') for _ in range(monomer))
+    unit = ''.join(mutated(base, 0.25, rng) for _ in range(types))
+    return ''.join(mutated(unit, 0.01, rng) for _ in range(copies))
+
+
+def monomeric_array(rng, monomers, monomer=171):
+    """A monomeric array: `monomers` copies of one monomer, each 25% diverged."""
+    base = ''.join(rng.choice('ACGT') for _ in range(monomer))
+    return ''.join(mutated(base, 0.25, rng) for _ in range(monomers))
+
+
+class TestArrays(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        self.rng = random.Random(7)
+        self.rand = lambda n: ''.join(self.rng.choice('ACGT') for _ in range(n))
+
+    def test_monomer_multiple(self):
+        for period, want in ((171, True), (170, True), (342, True), (2057, True), (2040, True), (153, False),
+                             (150, False), (5, False), (256, False), (2100, False)):
+            self.assertEqual(catalog.monomer_multiple(period, 171), want, period)
+
+    def test_base_period(self):
+        unit = self.rand(50)
+        seq = (self.rand(300) + ''.join(mutated(unit, 0.03, self.rng) for _ in range(60))).encode()
+        self.assertEqual(catalog.base_period(seq, 300, 1000, 351), 50)
+        # two types of monomer that alternate have the period of the pair
+        pair = unit + mutated(unit, 0.3, self.rng)
+        seq = ''.join(mutated(pair, 0.03, self.rng) for _ in range(30)).encode()
+        self.assertEqual(catalog.base_period(seq, 0, 1000, 351), 100)
+        # too near the end to test
+        self.assertIsNone(catalog.base_period(seq, len(seq) - 1350, 1000, 351))
+        self.assertIsNotNone(catalog.base_period(seq, len(seq) - 1351, 1000, 351))
+
+    def test_copy_lag(self):
+        hor, mono = hor_array(self.rng, 20), monomeric_array(self.rng, 80)
+        seq = (mono + hor + mono).encode()
+        at = len(mono)
+        # a window of the higher-order repeat has a copy a whole number of units (684 bp) on, and one
+        # at its end has it before
+        lag = catalog.copy_lag(seq, at + 2000, 1000, 256, 8000)
+        self.assertTrue(lag > 0 and lag % 684 == 0, lag)
+        lag = catalog.copy_lag(seq, at + len(hor) - 1000, 1000, 256, 8000)
+        self.assertTrue(lag < 0 and lag % 684 == 0, lag)
+        # no copy is nearer than the unit, and a unit 1% diverged is not a copy at 99.9%
+        self.assertIsNone(catalog.copy_lag(seq, at + 2000, 1000, 256, 600))
+        self.assertIsNone(catalog.copy_lag(seq, at + 2000, 1000, 256, 8000, identity=0.999))
+        # monomers that resemble each other are not copies
+        self.assertIsNone(catalog.copy_lag(seq, 2000, 1000, 256, 8000))
+        # the first window of a sequence has nothing before it, and is not its own copy
+        self.assertIsNone(catalog.copy_lag(seq, 0, 1000, 256, 8000))
+        lag = catalog.copy_lag(hor.encode(), 0, 1000, 256, 8000)
+        self.assertTrue(lag > 0 and lag % 684 == 0, lag)
+        # a window with an N, or cut short by the end of the sequence
+        gapped = seq[:at + 2500] + b'N' + seq[at + 2501:]
+        self.assertIsNone(catalog.copy_lag(gapped, at + 2000, 1000, 256, 8000))
+        self.assertIsNone(catalog.copy_lag(seq, len(seq) - 500, 1000, 256, 8000))
+
+    def test_hor_stretches(self):
+        stretches = functools.partial(catalog.hor_stretches, pad=0)
+        hor, other, mono = hor_array(self.rng, 20), hor_array(self.rng, 12), monomeric_array(self.rng, 40)
+        seq = (mono + hor + mono + other + mono).encode()
+        a, b = len(mono), len(mono) + len(hor) + len(mono)
+        # windows start every 1,000 bp from the interval's start, so a stretch's ends are within one:
+        # the window that an end falls in is part of it when enough of it is the repeat
+        got = stretches(seq, 0, len(seq), 171, 1000)
+        self.assertEqual(len(got), 2)
+        for (start, end, windows), (s, e) in zip(got, ((a, a + len(hor)), (b, b + len(other)))):
+            self.assertTrue(s - 1000 < start < s + 1000 and e - 1000 < end < e + 1000, (start, end, s, e))
+            self.assertTrue((end - start) // 1000 - 2 <= windows <= (end - start) // 1000)
+        # without the extension at its ends, a stretch lies within the repeat
+        for (start, end, windows), (s, e), ext in zip(stretches(seq, 0, len(seq), 171, 1000, edge_identity=0.9),
+                                                      ((a, a + len(hor)), (b, b + len(other))), got):
+            self.assertTrue(s <= start < s + 1000 and e - 1000 < end <= e, (start, end, s, e))
+            self.assertEqual(windows, (end - start) // 1000)
+            self.assertEqual(windows, ext[2])
+        # a gap that takes in the monomers between them makes them one, with no more such windows
+        self.assertEqual(stretches(seq, 0, len(seq), 171, 10000),
+                         [(got[0][0], got[1][1], got[0][2] + got[1][2])])
+        # an interval that the windows do not fill has one more window at its end
+        self.assertEqual(stretches(seq, a, a + len(hor), 171, 1000), [(a, a + len(hor), 14)])
+        self.assertEqual(stretches(seq, 0, len(mono), 171, 1000), [])
+        self.assertEqual(stretches(seq, a, a + 500, 171, 1000), [])
+        # the copies at an array's ends have diverged: a stretch takes them in, but they are not counted
+        base = self.rand(171)
+        unit = ''.join(mutated(base, 0.25, self.rng) for _ in range(4))
+        core = ''.join(mutated(unit, 0.01, self.rng) for _ in range(20))
+        ends = [''.join(mutated(unit, 0.1, self.rng) for _ in range(6)) for _ in range(2)]
+        seq = (mono + ends[0] + core + ends[1] + mono).encode()
+        a, b = len(mono) + len(ends[0]), len(mono) + len(ends[0]) + len(core)
+        (start, end, windows), = stretches(seq, 0, len(seq), 171, 1000, edge_identity=0.9)
+        self.assertTrue(a - 1000 < start < a + 1000 and b - 1000 < end < b + 1000, (start, end, a, b))
+        (xstart, xend, xwindows), = stretches(seq, 0, len(seq), 171, 1000)
+        self.assertTrue(len(mono) - 1000 < xstart < len(mono) + 1000, (xstart, len(mono)))
+        self.assertTrue(len(seq) - len(mono) - 1000 < xend < len(seq) - len(mono) + 1000, (xend, len(seq) - len(mono)))
+        self.assertEqual(xwindows, windows)
+        # a stretch is padded at both ends, within the interval and half way to the next at most
+        (padded,) = catalog.hor_stretches(seq, 0, len(seq), 171, 1000)
+        self.assertEqual(padded, (xstart - 3000, xend + 3000, xwindows))
+        self.assertEqual(catalog.hor_stretches(seq, xstart - 500, xend + 200, 171, 1000)[0][:2], (xstart - 500, xend + 200))
+        two = (core + mono[:4000] + core).encode()
+        (s1, e1, _), (s2, e2, _) = stretches(two, 0, len(two), 171, 1000)
+        self.assertTrue(0 < s2 - e1 < 6000, (e1, s2))
+        self.assertEqual([x[:2] for x in catalog.hor_stretches(two, 0, len(two), 171, 1000)],
+                         [(0, (e1 + s2) // 2), ((e1 + s2) // 2, len(two))])
+        # copies of a unit of another length are no higher-order repeat of the monomer
+        unit = self.rand(50)
+        sat = ''.join(mutated(unit, 0.01, self.rng) for _ in range(200)).encode()
+        self.assertIsNotNone(catalog.copy_lag(sat, 2000, 1000, 256, 8000))
+        self.assertEqual(stretches(sat, 0, len(sat), 171, 1000), [])
+
+    def test_find_arrays(self):
+        # an alpha-satellite array, a satellite of a 5 bp unit that trfind reported at two monomers, and
+        # an array too short to keep
+        alpha, short = hor_array(self.rng, 40), hor_array(self.rng, 4)
+        hsat = ''.join(mutated('AATGG', 0.1, self.rng) for _ in range(6000))
+        pad = self.rand(2000)
+        seq = pad + alpha + pad + hsat + pad + short + pad
+        at = lambda part: seq.index(part)
+        records = [('c', at(alpha), at(alpha) + 12000, 684), ('c', at(alpha) + 12500, at(alpha) + len(alpha), 171),
+                   ('c', at(alpha), at(alpha) + 5000, 37),              # no monomer's period: not part of it
+                   ('c', at(hsat), at(hsat) + len(hsat), 342),
+                   ('c', at(short), at(short) + len(short), 684),
+                   ('other', 0, 50000, 171)]                            # a contig with no sequence
+        seqs = {'c': seq.encode()}
+        found = catalog.find_arrays(records, seqs, 171, 20000, 1000)
+        self.assertEqual(found, [catalog.Array('c', at(alpha), at(alpha) + len(alpha), 'array_c_1', 3, 1.0, 1.0)])
+        self.assertEqual(catalog.find_arrays(records, seqs, 171, 20000, 1000, hor_identity=0),
+                         [catalog.Array('c', at(alpha), at(alpha) + len(alpha), 'array_c_1', 3, 1.0, None)])
+        # the two stretches are one array only when the gap allows, and neither is long enough alone
+        self.assertEqual(catalog.find_arrays(records, seqs, 171, 20000, 400), [])
+        both = catalog.find_arrays(records, seqs, 171, 10000, 400)
+        self.assertEqual([(a.start, a.end, a.id) for a in both],
+                         [(at(alpha), at(alpha) + 12000, 'array_c_1'),
+                          (at(alpha) + 12500, at(alpha) + len(alpha), 'array_c_2')])
+        # the short satellite is long enough, and its windows never have the monomer's period
+        self.assertEqual(len(hsat), 30000)
+        self.assertEqual(catalog.find_arrays(records[3:4], seqs, 171, 20000, 1000), [])
+        self.assertEqual(len(catalog.find_arrays(records[3:4], seqs, 171, 20000, 1000, min_share=0,
+                                                 hor_identity=0)), 1)
+
+    def test_find_arrays_higher_order(self):
+        # a monomeric array with a higher-order repeat array inside it: one candidate, of which only
+        # the higher-order repeats are kept; the monomeric array alone is no array
+        hor, left, right = hor_array(self.rng, 40), monomeric_array(self.rng, 150), monomeric_array(self.rng, 150)
+        pad = self.rand(2000)
+        seq = pad + left + hor + right + pad
+        a, n = len(pad) + len(left), len(left) + len(hor) + len(right)
+        seqs = {'c': seq.encode()}
+        records = [('c', len(pad), len(pad) + n, 171)]
+        (got,) = catalog.find_arrays(records, seqs, 171, 20000, 1000)
+        # with catalog.ARRAY_HOR_PAD of the monomers on each side, which are not higher-order repeats
+        lo, hi = a - catalog.ARRAY_HOR_PAD, a + len(hor) + catalog.ARRAY_HOR_PAD
+        self.assertTrue(lo - 1000 < got.start <= lo + 1000 and hi - 1000 <= got.end < hi + 1000, (got, lo, hi))
+        self.assertEqual(got.id, 'array_c_1')
+        self.assertTrue(0.75 < got.hor < 0.9, got.hor)
+        whole = catalog.find_arrays(records, seqs, 171, 20000, 1000, hor_identity=0)
+        self.assertEqual([(x.start, x.end, x.hor) for x in whole], [(len(pad), len(pad) + n, None)])
+        # the monomeric flanks alone: long enough, and alpha satellite, but no higher-order repeat
+        only = [('c', len(pad), a, 171)]
+        self.assertEqual(catalog.find_arrays(only, seqs, 171, 20000, 1000), [])
+        self.assertEqual(len(catalog.find_arrays(only, seqs, 171, 20000, 1000, hor_identity=0)), 1)
+        # the higher-order repeats are kept only when they are long enough themselves
+        self.assertEqual(catalog.find_arrays(records, seqs, 171, 30000, 1000), [])
+        # two of 13,680 bp with 10,260 bp of monomers between: one stretch of 37 kb when the gap allows,
+        # which holds 26 kb of higher-order repeats
+        part, mid = hor_array(self.rng, 20), monomeric_array(self.rng, 60)
+        seqs = {'c': (pad + part + mid + hor_array(self.rng, 20) + pad).encode()}
+        records = [('c', len(pad), len(seqs['c']) - len(pad), 171)]
+        self.assertEqual(catalog.find_arrays(records, seqs, 171, 30000, 20000), [])
+        (got,) = catalog.find_arrays(records, seqs, 171, 25000, 20000)
+        self.assertTrue(36000 <= got.end - got.start <= 38000 and 0.65 < got.hor < 0.75, got)
+        self.assertEqual(catalog.find_arrays(records, seqs, 171, 25000, 5000), [])
+
+    @unittest.skipUnless(HAVE_CC, 'no C compiler')
+    def test_arrays_of_a_reference(self):
+        from pgrealign import cli
+        alpha = hor_array(self.rng, 40)
+        fa, other = os.path.join(self.d, 'ref.fa'), os.path.join(self.d, 'other.fa')
+        with open(fa, 'w') as f:
+            f.write('>chrT\n%s\n' % (self.rand(3000) + alpha + self.rand(3000)).lower())
+        with open(other, 'w') as f:
+            f.write('>chrU\n%s\n' % self.rand(30000))
+        out = os.path.join(self.d, 'arrays.bed')
+        with mock.patch.dict(os.environ, {'PGREALIGN_CACHE': os.path.join(self.d, 'cache')}):
+            s = catalog.build_arrays(out, [other, fa], min_length=20000, jobs=2)
+            self.assertEqual(s['trfind'], catalog.tool_build('trfind'))
+            self.assertEqual((s['arrays'], [a['id'] for a in s['by_array']]), (1, ['array_chrT_1']))
+            a = s['by_array'][0]
+            self.assertEqual((a['chrom'], a['share'], s['bp']), ('chrT', 1.0, a['end'] - a['start']))
+            self.assertLessEqual(abs(a['start'] - 3000), 684)
+            self.assertLessEqual(abs(a['end'] - 3000 - len(alpha)), 684)
+            with open(out) as f:
+                self.assertEqual(f.read(), 'chrT\t%d\t%d\tarray_chrT_1\n' % (a['start'], a['end']))
+            # any BED of targets is read the same way
+            self.assertEqual([r.id for r in catalog.read_catalog(out)], ['array_chrT_1'])
+            # a contig left out, or a reference with no array, gives an empty BED
+            gz = os.path.join(self.d, 'none.bed.gz')
+            self.assertEqual(catalog.build_arrays(gz, [fa, other], min_length=20000, contigs=['chrU'])['arrays'], 0)
+            with gzip.open(gz, 'rt') as f:
+                self.assertEqual(f.read(), '')
+            with self.assertRaisesRegex(ValueError, 'no reference'):
+                catalog.build_arrays(out, [])
+            # the command line
+            with mock.patch('sys.stdout'):
+                cli.main(['arrays', '--reference', fa, '--min-length', '20000', '-o', out])
+            with open(out) as f:
+                self.assertEqual(f.read(), 'chrT\t%d\t%d\tarray_chrT_1\n' % (a['start'], a['end']))
+            self.assertTrue(os.path.exists(out + '.manifest.json'))
 
 
 if __name__ == '__main__':
