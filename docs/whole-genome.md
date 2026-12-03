@@ -164,8 +164,10 @@ comm -13 ref-contigs.txt target-contigs.txt
 Contigs are independent until merge, so each contig's `run` can be a process of its own, on one
 machine or on several. Each writes only its own directory and, for abPOA's files, the system
 temporary directory; two runs of the same contig must not run at once. Within a contig, `-j` sets
-the most regions realign and qc work on at once, each in its own worker process, which runs abPOA
-once per alignment, and `--max-memory` the memory their estimates may add up to; `-t` sets the
+the most regions realign and qc work on at once, each in its own worker process, and `--max-memory`
+the memory their estimates may add up to. realign's worker runs abPOA once for a region's unbanded
+alignments to the centre and once for its insertions', and once more for each alignment of a pair too
+large to align unbanded; qc's runs it once per alignment. `-t` sets the
 threads given to `vg snarls` and to `vg convert`, which streams the graph in prepare, extract and
 replace. `vg chunk`, `vg gbwt`, `vg paths`, `vg stats` and `vg view` use vg's own default thread
 counts. Each contig's prepare loads the whole-genome GBZ, so memory as well as cores limits how many

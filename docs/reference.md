@@ -481,8 +481,8 @@ counted by the limit each exceeds (`too_big`), the rest (`skipped`), the admitte
 all, and `need_gb`, the largest admitted region's memory estimate in GB, which is the least
 `--max-memory` that aligns them, with that region's id (`largest`); and `seconds`, an estimate of
 how long `realign` would take with the `-j` and `--max-memory` given, with `cpu_seconds`, the regions'
-own estimates in all ([Memory](#memory)). A region's estimate is a quarter of a second plus its work
-at 5 × 10^7 cells a second (`realign.seconds`, `realign.CELLS_PER_SECOND`), and the run's replays
+own estimates in all ([Memory](#memory)). A region's estimate is a tenth of a second plus its work
+at 6 × 10^7 cells a second (`realign.seconds`, `realign.CELLS_PER_SECOND`), and the run's replays
 `realign`'s order of starts (`memory.schedule_seconds`): where many regions each need a large share of
 the budget, they run a few at a time, and the run takes far longer than its regions' seconds over
 `-j`. A caller sizes its job by `need_gb` and `seconds`.
