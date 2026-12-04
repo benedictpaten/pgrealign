@@ -72,6 +72,7 @@ Each stage is a command that reads and writes files, so it can be run on its own
 |---|---|---|
 | `catalog` | genome | lists the reference's tandem repeats: the targets |
 | `arrays` | genome | lists the reference's long arrays of one monomer, such as alpha satellite: targets for an aligner made for them |
+| `targets` | genome, or contig | lists the reference's tandem arrays that the graph leaves unaligned: targets for an aligner made for them |
 | `prepare` | contig | cuts the contig from the whole-genome GBZ, and indexes its snarls and reference path |
 | `regions` | contig | anchors the targets, from the catalogue or any BED, in the contig's snarls |
 | `extract` | contig | collects each region's sequences, and where every walk passes through it |
@@ -321,6 +322,62 @@ further on, were left out. Hence the 3 kb.
 With `--hor-identity 0` there are 68 arrays, 82.4 Mb: 34 mostly higher-order alpha satellite and 34
 mostly monomeric, with 58% to 100% of each one's windows passing step 3, and none of another
 satellite.
+
+## Targets
+
+`targets` lists the tandem arrays that a graph leaves unaligned ([reference.md](reference.md#targets)),
+as targets for an aligner made for arrays. `arrays` reads only the reference, and knows one kind of
+array; `targets` starts from the graph, at the places where its aligner failed, and then reads the
+reference's sequence there.
+
+1. The graph. Where a graph's aligner could not align an array, each haplotype's copy of it lies on
+   nodes of its own: the haplotype's walk leaves the reference's nodes on one side of the array and
+   comes back on the other, on sequence that no other walk visits. A window's score is the share of
+   the haplotypes spanning it whose walks go around it so. A run off the reference counts only for
+   its private bases, since the graph has aligned the rest to other haplotypes, as it aligns an
+   insertion common to many of them. The reference's nodes on the two sides of a run can be megabases
+   apart where the graph aligned little of a centromere's satellites: at chr18's active array, in the
+   graph below, they are more than 5 Mb apart, hence a `--max-span` of 50 Mb.
+2. The sequence. Not all that a graph leaves unaligned is a tandem array, and a candidate does not
+   have an array's extent, since the parts of an array that the graph did align score low. So a target
+   is made of the tandem stretches around a candidate, moved out to the ends of their repeat by the
+   21-mers they hold twice or more. As for `arrays`' higher-order repeats, a copy at 0.9 identity ends
+   inside a repeat's diverged ends; the k-mers find the ends of a repeat of any unit, and are what
+   `extract` finds a haplotype's copy by.
+3. The filters. A target's windows must score `--min-score` on average, and the 31-mers of its
+   stretches must be single-copy in it in `--min-single-copy` of cases. An aligner of arrays aligns
+   two copies of a repeat by the sequence that tells them apart from the other copies, and an array of
+   near-identical copies has almost none. Of the five loci below, aligned with centrolign in groups,
+   the pairs in one group were aligned worst at DXZ4, which has the least such sequence (F1 against
+   edlib's pairwise alignments 0.12), and best at chr17's HSat3, which has the most (0.48).
+
+On a Minigraph-Cactus graph of 463 HPRC haplotypes besides CHM13 v2.0 (376 of chrX, 126 of chrY),
+one job per chromosome, `targets` finds 62 targets, 154.0 Mb. They hold all 26 of the cenSat
+annotation's active arrays, at least 90% of each. By the annotation the 154.0 Mb are 68.8 Mb of
+higher-order alpha satellite (62.3 Mb of it active), 29.3 Mb of HSat3, 27.0 Mb of HSat2, 14.4 Mb of
+HSat1B, 8.2 Mb of HSat1A, 2.4 Mb of beta satellite and 1.7 Mb of other classes; 2.1 Mb, in 7 targets
+on chromosome arms, is outside the annotation. At a score of 0.1 and with no single-copy test there
+are 74; the defaults leave out 11 by their score and one by its single-copy share: DXZ4, on chrX, at
+0.23%, against 0.37% for the lowest kept, chr6's 2.8 Mb active array. The share tends to be lower in
+longer arrays, so the margin is thinnest for them.
+
+The defaults rest on centrolign's alignment of five loci in one group. F1 over a sample of all pairs
+of haplotypes against centrolign's own pairwise alignments, before and after realigning:
+
+| locus | score | single-copy | Minigraph-Cactus | one group |
+|---|---|---|---|---|
+| chr17 HSat3 | 0.47 | 4.8% | 0.175 | 0.629 |
+| chr19:38.82 Mb | 0.59 | 0.43% | 0.043 | 0.143 |
+| chr19:39.94 Mb | 0.33 | 2.4% | 0.071 | 0.157 |
+| chr19:53.10 Mb | 0.21 | 0.59% | 0.232 | 0.177 |
+| DXZ4 | 0.67 | 0.23% | 0.064 | 0.064 |
+
+Against edlib's pairwise alignments, DXZ4 fell from 0.080 to 0.024.
+
+A chromosome takes 1.6 to 21 minutes, nearly all of it in the pass over the graph, read from vg's
+format at 33 to 48 s per GB of the graph's file (chrY 83 s); finding the targets from that pass
+takes 8 to 72 s. Memory is that of `vg convert -f`, about 1.15 times the size of the graph's file:
+38.6 GB for chr1.
 
 ## Preparing a contig
 
