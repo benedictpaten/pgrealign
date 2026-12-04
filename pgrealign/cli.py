@@ -49,6 +49,24 @@ def cmd_arrays(a):
     _print(summary)
 
 
+def cmd_targets(a):
+    from . import provenance, targets
+    started = time.time()
+    summary = targets.build(a.out, a.graph, a.reference, a.contigs.split(','), ref_sample=a.ref_sample, vg=a.vg,
+                            threads=a.threads, prefix=a.prefix, min_score=a.min_score,
+                            min_haplotypes=a.min_haplotypes, min_length=a.min_length,
+                            min_single_copy=a.min_single_copy, gap=a.gap, max_span=a.max_span)
+    inputs = {'graph': a.graph}
+    inputs.update({'reference_%d' % i: f for i, f in enumerate(a.reference)})
+    provenance.write_manifest(a.out, 'targets', inputs,
+                              {'contigs': a.contigs.split(','), 'ref_sample': a.ref_sample, 'prefix': a.prefix,
+                               'min_score': a.min_score, 'min_haplotypes': a.min_haplotypes,
+                               'min_length': a.min_length, 'min_single_copy': a.min_single_copy, 'gap': a.gap,
+                               'max_span': a.max_span},
+                              tools=_tools(a, 'vg'), extra={'summary': summary}, started=started)
+    _print(summary)
+
+
 def drop_samples_of(a):
     """The samples prepare removes: none with --keep-all-samples, else --drop-sample, else the default."""
     from . import prepare
@@ -257,6 +275,12 @@ def main(argv=None):
     from .prepare import DROP_SAMPLES
     from .realign import CENTRES, MAX_ALIGNMENT, MAX_CELLS, MAX_EXCESS, MAX_WORK, MIN_SHARE
     from .star import SCORES
+    from .targets import GAP as targets_gap
+    from .targets import MAX_SPAN as targets_max_span
+    from .targets import MIN_HAPLOTYPES as targets_min_haplotypes
+    from .targets import MIN_LENGTH as targets_min_length
+    from .targets import MIN_SCORE as targets_min_score
+    from .targets import MIN_SINGLE_COPY as targets_min_single_copy
     default_drop = ','.join(DROP_SAMPLES) or 'none'
     default_memory = default_gb()
     scores_help = ("abPOA's scores for every alignment, as its flags -M, -X, -O and -E; a flag left out takes "
@@ -320,6 +344,37 @@ def main(argv=None):
                    help='a trfind binary built from pgrealign/c/trfind.c, as a path or a name on PATH '
                         '[compiled on first use]')
     c.set_defaults(func=cmd_arrays)
+
+    c = sub.add_parser('targets', help="the tandem arrays of a reference that its graph leaves unaligned")
+    c.add_argument('-o', '--out', required=True, help='output BED of the targets (.bed or .bed.gz)')
+    c.add_argument('--graph', required=True,
+                   help='the graph: a GFA, or a graph vg reads (.gbz, .vg, .pg, .hg, .xg)')
+    c.add_argument('--reference', nargs='+', required=True, metavar='FASTA',
+                   help="FASTA file(s) holding the reference's sequence of each of --contigs")
+    c.add_argument('--contigs', required=True, help="comma-separated contigs of the reference to look on")
+    c.add_argument('--ref-sample', default='CHM13', help='the reference sample [CHM13]')
+    c.add_argument('--prefix', default='array', help="a target's id is <prefix>_<contig>_<n> [array]")
+    c.add_argument('--min-score', type=float, default=targets_min_score,
+                   help="least score of a candidate's windows, and of a target's on average: the share of "
+                        "the haplotypes spanning a window that go around it, each weighted by the share of "
+                        "its detour on nodes no other haplotype visits [%g]" % targets_min_score)
+    c.add_argument('--min-haplotypes', type=float, default=targets_min_haplotypes,
+                   help="least share of the graph's haplotypes that must span a candidate's windows [%g]"
+                        % targets_min_haplotypes)
+    c.add_argument('--min-length', type=int, default=targets_min_length,
+                   help='shortest stretch of tandem windows to make a target, in bp [%d]' % targets_min_length)
+    c.add_argument('--min-single-copy', type=float, default=targets_min_single_copy,
+                   help="least share of the k-mers of a target's tandem stretches that occur once in it [%g]"
+                        % targets_min_single_copy)
+    c.add_argument('--gap', type=int, default=targets_gap,
+                   help="candidates' windows, tandem windows, and stretches moved out to their repeat's "
+                        "ends, at most this many bp apart are taken together [%d]" % targets_gap)
+    c.add_argument('--max-span', type=int, default=targets_max_span,
+                   help="leave out a haplotype's detour whose reference nodes are further apart than this "
+                        "[%d]" % targets_max_span)
+    vg_arg(c)
+    c.add_argument('-t', '--threads', type=int, default=4, help='threads for vg convert [4]')
+    c.set_defaults(func=cmd_targets)
 
     c = sub.add_parser('prepare', help='cut one contig from a whole-genome GBZ; its snarls and reference index')
     g = c.add_mutually_exclusive_group(required=True)

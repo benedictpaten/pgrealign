@@ -112,6 +112,7 @@ This section and those that follow it, up to
 |---|---|---|---|
 | `catalog` | a genome | RepeatMasker BED, reference FASTA | catalogue BED |
 | `arrays` | a genome | reference FASTA | BED of arrays |
+| `targets` | a genome, or some of its contigs | a graph, reference FASTA | BED of targets |
 | `prepare` | a contig | whole-genome GBZ | `<contig>.gbz`, `<contig>.snarls.pb`, `<contig>.ref.tsv.gz` |
 | `regions` | a contig | targets, snarls, reference index | `regions.tsv` |
 | `extract` | a contig | `<contig>.gbz`, `regions.tsv` | `packages.jsonl.gz`, `occurrences.tsv.gz`, `interiors.tsv.gz`, `summary.json` |
@@ -151,12 +152,12 @@ Options that control the same thing in several stages:
 
 | option | stages | controls |
 |---|---|---|
-| `--vg` | prepare, regions, extract, replace, verify, run, merge | the vg binary |
+| `--vg` | targets, prepare, regions, extract, replace, verify, run, merge | the vg binary |
 | `--abpoa` | realign, qc, run | the abPOA binary |
-| `-t`, `--threads` | prepare, extract, replace, run | threads for vg |
+| `-t`, `--threads` | targets, prepare, extract, replace, run | threads for vg |
 | `-j`, `--jobs` | catalog, arrays, realign, qc, run | the most work done in parallel |
 | `--max-memory` | realign, qc, run | the memory, in GB, that the regions worked on at once may need in all; it decides only how many run at once ([Memory](#memory)) |
-| `--ref-sample` | prepare, extract, qc, run | the reference sample, CHM13 unless set |
+| `--ref-sample` | targets, prepare, extract, qc, run | the reference sample, CHM13 unless set |
 | `--drop-sample`, `--keep-all-samples` | prepare, run | the samples `prepare` removes ([Dropped samples](#dropped-samples)) |
 | `--scores` | realign, qc, run | abPOA's scores |
 | `--max-cells` | realign, qc, run | the largest pairwise alignment run unbanded, and through it the largest alignment of any kind, 7 times as many cells, beyond which `realign` leaves a region as it is and `qc` skips a pair ([Limits](#limits), [qc](#qc)) |
@@ -282,6 +283,61 @@ The summary holds the number of `arrays`, their total length in `bp`, `by_array`
 candidate it was cut from, and the `share` of them that have it, and `hor`, the share of the array's
 own bases in windows that are higher-order repeats, null with `--hor-identity 0`), and `trfind`, as
 `catalog`'s does. The manifest holds each input's MD5.
+
+### targets
+
+`targets` lists the tandem arrays of a reference that its graph leaves unaligned, as a BED of targets
+for an aligner made for arrays. Where a graph's aligner could not align an array, its haplotypes go
+around the reference's copy on sequence that no other haplotype shares, and `targets` looks for that
+first. It reads `--graph` once: a GFA, or a graph vg reads (`.gbz`, `.vg`, `.pg`, `.hg`, `.xg`), through
+`vg convert -f`. It reads the reference's sequence of each of `--contigs` from `--reference`, FASTA files,
+plain or gzipped, named as the contigs are in the graph.
+
+A haplotype's run off the reference is a stretch of its walk on nodes the reference's walk does not
+visit, from 1 kb, merged with the next when at most 2 kb of the walk lies between them, of at least
+10 kb, between two reference nodes of one contig: it goes around the reference between them. Its
+private share is the share of its bases on nodes that no other haplotype's walk visits. Each 10 kb
+window of the reference scores the sum of the private shares of the runs that go around it, over the
+haplotypes that span it, those with a walk that has reference nodes on both sides of it. The walks of
+`--ref-sample`, and of samples whose names start with `_`, such as minigraph's segment paths in a
+Minigraph-Cactus graph, count for neither. The reference's walk on a contig is its W line, or a P
+line named `<ref-sample>#0#<contig>` or `<ref-sample>#<contig>`.
+
+- `--min-score`: windows that score at least this, and that at least `--min-haplotypes` of the graph's
+  haplotypes span, are candidates, those within `--gap` of each other taken together; a candidate is
+  kept when it is 30 kb or more. A target is kept when its windows score at least this on average.
+- `--min-haplotypes`: the least share of the graph's haplotypes that must span a candidate's windows.
+- `--max-span`: a run between reference nodes further apart than this counts for nothing.
+- `--min-length`: the shortest stretch of tandem windows that makes a target.
+- `--min-single-copy`: a target is kept when at least this share of the 31-mers that start in its
+  stretches of tandem windows occur once in it. An aligner of arrays places a repeat's copies by the
+  sequence that tells them apart, which an array of copies with almost none of it lacks.
+- `--gap`: candidates' windows, tandem windows, and stretches moved out to their repeat's ends, at most
+  this many bp apart are taken together.
+- `--prefix`: a target's id is `<prefix>_<contig>_<n>`, with n counting the contig's kept targets from 1.
+
+Around each candidate, 50 kb on each side, a 1 kb window every 2 kb is tandem when it has a copy
+100 bp to 30 kb away in 90% of its bases, as `arrays` tests a window for a higher-order repeat; a
+candidate of over 3 Mb has 1,500 windows, further apart. Tandem windows within `--gap` of each other
+make a stretch, and a stretch of at least `--min-length` that overlaps the candidate is moved out to
+its repeat's ends: over the 1 kb windows beyond it, in turn, while 30% of their 21-mers, one every
+16 bp, are 21-mers the stretch holds twice or more, or no more than three in a row are not, and at
+most 300 kb on each side. `extract` finds a haplotype's copy of a target by the same k-mers, and finds
+none where the target holds part of a repeat whose rest lies outside it. Stretches within `--gap` of
+each other once moved are one target.
+
+It writes a BED of chrom, start, end and id to `-o`, gzipped when the name ends in `.gz`, in the
+order of `--contigs` and, within one, of the coordinates, and an empty file when there are none.
+`regions` and `run` read it as any BED of targets ([format](#target-beds-and-the-catalogue)).
+
+The summary holds the number of `targets` kept and their total length in `bp`, the graph's
+`haplotypes` and their `runs`, the `candidates` (each one's `chrom`, `start` and `end`, its windows'
+highest `score`, the most haplotypes that span one of them, the share of its tandem windows, and its
+stretches), and `by_target`, every target found, kept or not: its `chrom`, `start`, `end` and `length`,
+its `id` when kept, its stretches (`cores`), its windows' mean and highest score, the median number of
+haplotypes that span them, the `haplotypes` with runs over half of it or more and the length of those
+runs (`run_bp`), the highest share of tandem windows of its stretches, its `single_copy` share, and its
+`status`: `kept`, or the first test it fails, `low_score` or `low_single_copy`.
 
 ### prepare
 
