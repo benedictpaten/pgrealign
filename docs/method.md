@@ -352,9 +352,9 @@ reference's sequence there.
    edlib's pairwise alignments 0.12), and best at chr17's HSat3, which has the most (0.48).
 
 On a Minigraph-Cactus graph of 463 HPRC haplotypes besides CHM13 v2.0 (376 of chrX, 126 of chrY),
-one job per chromosome, `targets` finds 62 targets, 154.0 Mb. They hold all 26 of the cenSat
-annotation's active arrays, at least 90% of each. By the annotation the 154.0 Mb are 68.8 Mb of
-higher-order alpha satellite (62.3 Mb of it active), 29.3 Mb of HSat3, 27.0 Mb of HSat2, 14.4 Mb of
+one job per chromosome, `targets` finds 62 targets, 153.6 Mb. They hold all 26 of the cenSat
+annotation's active arrays, at least 98.7% of each. By the annotation the 153.6 Mb are 68.7 Mb of
+higher-order alpha satellite (62.4 Mb of it active), 28.9 Mb of HSat3, 27.0 Mb of HSat2, 14.6 Mb of
 HSat1B, 8.2 Mb of HSat1A, 2.4 Mb of beta satellite and 1.7 Mb of other classes; 2.1 Mb, in 7 targets
 on chromosome arms, is outside the annotation. At a score of 0.1 and with no single-copy test there
 are 74; the defaults leave out 11 by their score and one by its single-copy share: DXZ4, on chrX, at
