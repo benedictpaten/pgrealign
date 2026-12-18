@@ -117,6 +117,17 @@ class TestAssign(unittest.TestCase):
                                      'no chain encloses 25-85 within 30 bp'),
                                     ('a', 12, 14, 30, 40, 30, 'a', 'ok', '')])
 
+    def test_contig_without_chains(self):
+        # a contig that nothing else aligns to is one node, with no snarl: its targets keep their
+        # own intervals, and nothing on it is realigned
+        A = regions.Anchors(regions.chains_from_pairs([], [(10, '+', 0, 100316)]))
+        rs = regions.assign([Target('e', 45, 55, 'STR'), Target('f', 900, 950, 'VNTR')], A, 'chrT', pad=10,
+                            contig_length=100316)
+        self.assertEqual(rows(rs), [('e', '.', '.', 45, 55, 10, 'e', 'too_long',
+                                     'no chain boundary nodes on the reference'),
+                                    ('f', '.', '.', 900, 950, 50, 'f', 'too_long',
+                                     'no chain boundary nodes on the reference')])
+
     def test_target_outside_the_boundary_nodes(self):
         # one chain, 12-14-16: a target wholly before node 12 or after node 16 has no anchors on both sides
         A = anchors([(12, 14), (14, 16)])

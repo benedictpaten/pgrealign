@@ -450,7 +450,9 @@ A region whose anchors cannot lie within `--max-span` of each other gets the sta
 that later stages leave it as it is; every other region is `ok`. A target that no chain anchors
 within `--max-span` keeps its own unpadded interval, with `.` for both anchors, and takes no part in
 merging, so another region can overlap it. Merged targets that cannot be anchored again as one keep
-the outermost anchors of the regions that merged.
+the outermost anchors of the regions that merged. A contig with no snarl, such as a reference contig
+that no other haplotype aligns to, which is one node, has no chain at all: every target on it is
+`too_long`, and there is nothing to realign.
 
 ## Extract
 
