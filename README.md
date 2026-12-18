@@ -107,6 +107,7 @@ picks. Only a region that is `ok` at all three is replaced; every other region k
 |---|---|
 | `catalog` | builds a reference's tandem-repeat catalogue from its RepeatMasker annotation, its FASTA, or both; `--trf` runs TRF on the FASTA as RepeatMasker would, for a reference with no annotation, and `--strf` runs pgrealign's reimplementation of it instead |
 | `arrays` | lists a reference's long tandem arrays of one monomer, such as the alpha-satellite arrays of its centromeres, from its FASTA, as a BED of targets: by default their higher-order repeats alone |
+| `targets` | lists the tandem arrays of a reference that its graph leaves unaligned, from the graph and the reference's FASTA, as a BED of targets for an aligner made for arrays |
 | `prepare` | cuts one contig's component, the connected part of the graph that holds its reference walk, out of a whole-genome GBZ, with its snarls and the reference walk's node positions, and by default drops the gref_CHM13 cover ([Known gaps](#known-gaps)); with `--graph`, writes the snarls and positions of a graph that is already the contig's, such as a Minigraph-Cactus chromosome `.vg` |
 | `regions` | places each target between two anchor nodes, and merges regions that would interfere |
 | `extract` | reads the contig's walks once, and writes the alleles and fragments of each `ok` region as a package |
@@ -218,6 +219,7 @@ pgrealign/        the package: one module per stage, except run (pipeline.py), p
   star.py         the star alignment, which reads no graph and no file
   induce.py       the graph of an alignment, used by replace
   graph.py        reading a graph as a stream of GFA lines
+  targets.py      targets: the arrays a graph leaves unaligned
   memory.py       abPOA's memory, and running regions in parallel within a memory budget
   provenance.py   the manifest written beside each stage's output
   cli.py          the pgrealign command line
