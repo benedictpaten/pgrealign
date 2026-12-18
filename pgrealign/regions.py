@@ -39,7 +39,9 @@ its own interior.
 `too_long` and is not realigned:
 - A target with no chain enclosing it, or none within `max_span`, keeps its own interval. Its row has
   '.' anchors, and the target's start, end and length as ref_start, ref_end and span. Another region
-  can still overlap it.
+  can still overlap it. On a contig with no chain at all, every target is such a row: a contig that
+  no other haplotype aligns to, such as many of GRCh38's unplaced and unlocalized ones, is one node,
+  with no snarl.
 - Merged targets that cannot be re-anchored as one keep the outermost anchors of the regions merged.
 
 **Output.** `regions.tsv`, one row per region, in reference order:
@@ -114,17 +116,18 @@ class Anchors:
             for st, en, n in ch:
                 pts.append((st, en, n, ci))
         pts.sort()
-        if not pts:
-            raise AnchorError('no chain boundary nodes on the reference')
         self.pts = pts
         self.starts = [p[0] for p in pts]
         self.ends_sorted = sorted((p[1], k) for k, p in enumerate(pts))
         self.ends = [e for e, _ in self.ends_sorted]
-        self.first_end = min(p[1] for p in pts)
-        self.last_start = max(p[0] for p in pts)
+        # none on a contig with no snarl, such as one that nothing else aligns to, which is one node
+        self.first_end = min((p[1] for p in pts), default=None)
+        self.last_start = max((p[0] for p in pts), default=None)
 
     def query(self, a0, b0, max_span):
         """(L, R) as (start, end, node) around [a0, b0), clamped to the outermost boundary nodes."""
+        if not self.pts:
+            raise AnchorError('no chain boundary nodes on the reference')
         a0, b0 = max(a0, self.first_end), min(b0, self.last_start)
         if a0 >= b0:
             raise AnchorError('no boundary nodes on both sides of %d-%d' % (a0, b0))

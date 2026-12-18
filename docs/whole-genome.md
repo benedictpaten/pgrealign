@@ -466,7 +466,7 @@ These statuses can be changed by an option, or point to a fault:
 
 | status | what it means | what to do |
 |---|---|---|
-| `too_long` | no pair of anchors within `--max-span` encloses the target | raise regions' `--max-span`, at the cost of larger regions |
+| `too_long` | no pair of anchors within `--max-span` encloses the target | raise regions' `--max-span`, at the cost of larger regions; nothing, when the note is `no chain boundary nodes on the reference`: nothing else aligns to that contig |
 | `complex` | a path passes through the region in a way replace cannot rewrite, or runs visit one of its nodes both ways, as at an inversion | if it visits no anchor and spells more than `--max-internal-bp` bases, raise that; an inversion is left as it is by design |
 | `too_big` | one of the region's alignments would fill more than 7 times `--max-cells` cells, or the alleles hold more than 40 million bases, or the region's work exceeds `--max-work`; the message says which | raise that limit, with the time or memory to match; no option changes the second |
 | `not_homologous` | an allele shares less than `--min-share` of its 15-mers with the centre: it is unrelated to the others, or reversed | nothing: such a region keeps its subgraph by design ([method.md](method.md#homology)); lower `--min-share`, or 0, only to measure what aligning it would do |

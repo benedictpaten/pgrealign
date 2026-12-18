@@ -417,7 +417,9 @@ A region whose anchors cannot lie within `--max-span` bp of each other, measured
 R's end, gets the status `too_long`, and later stages leave it as it is. A target that no chain
 encloses within that distance keeps its own interval, has no anchors and takes no part in merging,
 so it can overlap an `ok` region; merged targets that cannot be anchored as one keep the outermost
-anchors of the regions merged. With a larger `--max-span`, `regions` admits longer regions, whose
+anchors of the regions merged. On a contig with no snarl, such as a reference contig that no other
+haplotype aligns to (one node, like many of GRCh38's unplaced contigs), every target is such a row,
+with the note `no chain boundary nodes on the reference`. With a larger `--max-span`, `regions` admits longer regions, whose
 alignment costs more memory and time in `realign`.
 
 The summary holds the number of the contig's `targets`, of `chains` found (null with no targets), of
