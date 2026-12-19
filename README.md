@@ -26,7 +26,7 @@ regions and, under replace's default numbering, every node's id.
 
 ## Install
 
-pgrealign needs Python 3.9 or later and uses the standard library only. From the repository root:
+pgrealign needs Python 3.9 or later and numpy, which `targets` and `extract` use. From the repository root:
 
 ```
 pip install -e .

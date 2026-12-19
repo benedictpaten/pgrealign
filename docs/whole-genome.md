@@ -169,7 +169,7 @@ the memory their estimates may add up to. realign's worker runs abPOA once for a
 alignments to the centre and once for its insertions', and once more for each alignment of a pair too
 large to align unbanded; qc's runs it once per alignment. `-t` sets the
 threads given to `vg snarls` and to `vg convert`, which streams the graph in prepare, extract and
-replace. `vg chunk`, `vg gbwt`, `vg paths`, `vg stats` and `vg view` use vg's own default thread
+replace, and the threads that compress extract's outputs. `vg chunk`, `vg gbwt`, `vg paths`, `vg stats` and `vg view` use vg's own default thread
 counts. Each contig's prepare loads the whole-genome GBZ, so memory as well as cores limits how many
 contigs one machine runs at once. Each run keeps to its own `--max-memory`, so runs at once on one
 machine each need their share of it, and that share must hold the largest region realign admits:

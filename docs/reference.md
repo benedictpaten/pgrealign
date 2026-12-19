@@ -154,7 +154,7 @@ Options that control the same thing in several stages:
 |---|---|---|
 | `--vg` | targets, prepare, regions, extract, replace, verify, run, merge | the vg binary |
 | `--abpoa` | realign, qc, run | the abPOA binary |
-| `-t`, `--threads` | targets, prepare, extract, replace, run | threads for vg |
+| `-t`, `--threads` | targets, prepare, extract, replace, run | threads for vg; `extract` also compresses its outputs in that many threads |
 | `-j`, `--jobs` | catalog, arrays, realign, qc, run | the most work done in parallel |
 | `--max-memory` | realign, qc, run | the memory, in GB, that the regions worked on at once may need in all; it decides only how many run at once ([Memory](#memory)) |
 | `--ref-sample` | targets, prepare, extract, qc, run | the reference sample, CHM13 unless set |

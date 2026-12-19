@@ -162,16 +162,31 @@ Outputs, in the output directory:
   whole (`internal_candidates`), the regions an anchor-free walk longer than `max_internal_bp`
   made complex (`internal_too_long`), the regions whose runs visit a node both ways (`both_ways`), and
   the anchor-free walks flipped to run with their region (`internal_flipped`).
+
+The gzipped outputs are written at gzip level GZIP_LEVEL, by `threads` threads, each compressing its
+own block of the file into a gzip member (GzipWriter). They read as one file: what they hold does not
+depend on the level or the threads. The packages are mostly DNA, on which zlib's higher levels are many
+times slower and compress little better.
+
+**Speed** (anchor_pass, without exit edges). The pass reads each walk's steps into arrays (numpy) and
+finds its anchors there, without a Python object per step outside the runs. A run of at most MEMO_STEPS
+steps that takes the same steps as an earlier run of its region spells the same sequence and adds nothing
+to the interior, so it is looked up rather than spelled again. A run all of whose steps are forward, in
+the region's orientation, visits only the nodes that do not have FWD among their ways yet (visit_ids).
 """
 import bisect
 import collections
+import concurrent.futures
 import gzip
 import itertools
 import json
 import os
+import zlib
 from array import array
 
-from .graph import GfaStream, parse_w, revcomp, spell, walk_key, STEP
+import numpy as np
+
+from .graph import GfaStream, Walk, parse_w, revcomp, spell, walk_key, STEP
 
 # trimming to the targets (find_cores)
 CORE_K = 21             # k-mer length
@@ -183,6 +198,104 @@ CORE_ENRICHMENT = 10    # a target k-mer is at least this many times denser in t
 CORE_MIN_STRETCH = 100000   # in a region with several targets, a stretch at least this long is in the core
 # shared ends (shared_cut)
 SHARED_GAP = 1000       # a run's end is left off through shared nodes at most this many bp of the run apart
+# writing and speed
+GZIP_LEVEL = 1          # the gzip level of the outputs
+GZIP_BLOCK = 1 << 22    # characters of text in each gzip member, which one thread compresses
+MEMO_STEPS = 256        # a region remembers the sequence of each run of at most this many steps
+
+
+class GzipWriter:
+    """A text file written gzip-compressed, for gzip.open(path, 'rt') to read, at `level` and by `threads`
+    threads: the text is cut into blocks of `block` characters, each compressed on its own into a gzip
+    member, and the members are written in order. zlib lets go of the GIL while it compresses, and at
+    most two blocks per thread wait to be written."""
+
+    def __init__(self, path, threads=1, level=None, block=None):
+        self.f = open(path, 'wb')
+        self.level = GZIP_LEVEL if level is None else level
+        self.block = GZIP_BLOCK if block is None else block
+        self.parts, self.n, self.members = [], 0, 0
+        self.pool = concurrent.futures.ThreadPoolExecutor(threads) if threads > 1 else None
+        self.pending = collections.deque()
+        self.max_pending = 2 * threads
+
+    def _compress(self, text):
+        c = zlib.compressobj(self.level, zlib.DEFLATED, 31)
+        return c.compress(text.encode()) + c.flush()
+
+    def _member(self, text):
+        self.members += 1
+        if self.pool is None:
+            self.f.write(self._compress(text))
+            return
+        self.pending.append(self.pool.submit(self._compress, text))
+        while len(self.pending) > self.max_pending:
+            self.f.write(self.pending.popleft().result())
+
+    def write(self, s):
+        if self.n + len(s) < self.block:
+            self.parts.append(s)
+            self.n += len(s)
+            return len(s)
+        # the block begun, completed from the start of s, then s's whole blocks: s is never copied whole
+        i = self.block - self.n
+        self.parts.append(s[:i])
+        self._member(''.join(self.parts))
+        while len(s) - i >= self.block:
+            self._member(s[i:i + self.block])
+            i += self.block
+        self.parts, self.n = ([s[i:]], len(s) - i) if i < len(s) else ([], 0)
+        return len(s)
+
+    def close(self):
+        if self.f is None:
+            return
+        try:
+            if self.parts or not self.members:
+                self._member(''.join(self.parts))
+            while self.pending:
+                self.f.write(self.pending.popleft().result())
+        finally:
+            if self.pool is not None:
+                self.pool.shutdown()
+            self.f.close()
+            self.f = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+_STEP_SEP = bytes.maketrans(b'<>', b'  ')
+
+
+def walk_of(line):
+    """parse_w(line), copying the walk string once rather than twice."""
+    p = 0
+    for _ in range(6):
+        p = line.index('\t', p) + 1
+    q = line.find('\t', p)
+    if q >= 0:
+        steps = line[p:q]
+    else:
+        steps = line[p:-1] if line.endswith('\n') else line[p:]
+    x = line[:p - 1].split('\t')
+    return Walk(x[1], x[2], x[3], x[4], x[5], steps)
+
+
+def tokenize(steps):
+    """(nodes, reverse, starts) of a walk string such as '>12<13>14': its nodes (int64), whether each step
+    is reverse ('<'), and where each step starts in the string, as arrays."""
+    b = steps.encode('ascii')
+    a = np.frombuffer(b, dtype=np.uint8)
+    starts = np.flatnonzero(a > 57)     # '<' and '>' sort after the digits
+    ids = np.fromstring(b.translate(_STEP_SEP), dtype=np.int64, sep=' ') if len(b) else np.zeros(0, np.int64)
+    if len(ids) != len(starts) or (len(starts) and starts[0] != 0):
+        raise ValueError('not a walk: %s' % steps[:200])
+    return ids, a[starts] == 60, starts
 
 
 class TargetKmers:
@@ -291,7 +404,7 @@ FWD, REV = 1, 2         # the ways a run visits an interior node, in the region'
 class RegionRuns:
     """Everything one region collects during the pass."""
     __slots__ = ('alleles', 'fragments', 'interior', 'complex', 'n_runs', 'ref', 'both_ways', 'allow_inversions',
-                 'exit_runs', 'kept_runs', 'kept_run_bp', 'trim', 'shared')
+                 'exit_runs', 'kept_runs', 'kept_run_bp', 'trim', 'shared', 'memo', 'fwd')
 
     def __init__(self, allow_inversions=False):
         self.ref = None         # the allele the reference sample's walk spells
@@ -307,6 +420,8 @@ class RegionRuns:
         self.kept_run_bp = 0
         self.trim = collections.Counter()   # trim_targets: the counts of the package's `trim`
         self.shared = collections.Counter()     # trim_shared: the counts of the package's `shared`
+        self.memo = {}          # anchor_pass: (orient, a run's steps as in its W line) -> the sequence it spells
+        self.fwd = None         # anchor_pass: the interior nodes with FWD among their ways (visit_ids)
 
     def visit(self, key, steps):
         """Record the interior nodes of walk `key`'s run, `steps` in the region's forward orientation. A
@@ -319,6 +434,29 @@ class RegionRuns:
             if had and not had & way and turned is None:
                 turned = n
             self.interior[n] = had | way
+        if self.fwd is not None:
+            self.fwd.update(n for o, n in steps if o == '>')
+        if turned is not None:
+            self.both_ways = True
+            if not self.allow_inversions:
+                self.complex.append('%s: visits node %d both ways, as at an inversion' % (key, turned))
+
+    def visit_ids(self, key, ids):
+        """visit() of forward steps of the nodes `ids` (a list). A run whose nodes all have FWD among
+        their ways already changes nothing; otherwise only the steps on the other nodes are visited, in
+        order, which is all that visit() would change. Keeps `fwd`, the nodes with FWD, up to date, as
+        visit() does once it is set."""
+        fwd = self.fwd
+        if fwd.issuperset(ids):
+            return
+        interior = self.interior
+        turned = None
+        for n in list(itertools.filterfalse(fwd.__contains__, ids)):
+            had = interior.get(n, 0)
+            if had and not had & FWD and turned is None:
+                turned = n
+            interior[n] = had | FWD
+            fwd.add(n)
         if turned is not None:
             self.both_ways = True
             if not self.allow_inversions:
@@ -651,6 +789,94 @@ def ref_spell(index, starts, seq, lo, hi):
     return ''.join(out)
 
 
+def anchor_pass(lines, regs, runs, anchor_of, seq, occ_out, ref_sample, max_internal_bp, candidates, long_walks,
+                long_at):
+    """extract's pass over the GFA `lines` without exit edges: the S lines go into `seq` (a dict), and
+    each W line's runs through the regions `regs` (by anchor_of {str(node): [(region, 'L'|'R')]}) into
+    `runs` and `occ_out`, as record() would put them. Its anchor-free walks go into `candidates` [(key, walk
+    string)], or, longer than max_internal_bp, into long_walks and long_at. Returns the number of walks."""
+    n_walks = 0
+    anchors = None
+    for rr in runs.values():
+        rr.fwd = {n for n, way in rr.interior.items() if way & FWD}
+    for line in lines:
+        t = line[0]
+        if t == 'S':
+            x = line.split('\t', 3)
+            seq[int(x[1])] = x[2].rstrip('\n')
+            continue
+        if t != 'W':
+            continue
+        if anchors is None:
+            anchors = {int(n): a for n, a in anchor_of.items()}
+            is_anchor = np.zeros(max(max(anchors, default=0), max(seq, default=0)) + 1, dtype=bool)
+            is_anchor[list(anchors)] = True
+        n_walks += 1
+        w = walk_of(line)
+        key = walk_key(w)
+        ids, rev, starts = tokenize(w.steps)
+        n = len(ids)
+        if n and int(ids.max()) >= len(is_anchor):
+            # a node with no S line before this walk
+            is_anchor = np.concatenate([is_anchor, np.zeros(int(ids.max()) + 1 - len(is_anchor), dtype=bool)])
+        hit = np.flatnonzero(is_anchor[ids])
+        if not len(hit):
+            if regs and n:
+                if sum(map(len, map(seq.__getitem__, ids.tolist()))) <= max_internal_bp:
+                    candidates.append((key, w.steps))
+                else:
+                    k = len(long_walks)
+                    for node in ids.tolist():
+                        long_at.setdefault(node, k)
+                    long_walks.append(key)
+            continue
+        hits = {}
+        for i, node, r in zip(hit.tolist(), ids[hit].tolist(), rev[hit].tolist()):
+            o = '<' if r else '>'
+            for rid, side in anchors[node]:
+                occ = hits.get(rid)
+                if occ is None:
+                    occ = hits[rid] = []
+                occ.append((i, side, o))
+        end = len(w.steps)
+        for rid, occ in hits.items():
+            rr = runs[rid]
+            for typ, orient, a, b in runs_of_walk(range(n), occ):
+                if typ == 'complex':
+                    rr.complex.append('%s: %s' % (key, orient))
+                    continue
+                s = mk = None
+                if b - a <= MEMO_STEPS:
+                    # the same steps as an earlier run: the same sequence, and nothing new for the interior
+                    mk = (orient, w.steps[starts[a] if a < n else end:starts[b] if b < n else end])
+                    s = rr.memo.get(mk)
+                if s is None:
+                    ri, rv = ids[a:b], rev[a:b]
+                    if orient == '-':
+                        ri, rv = ri[::-1], ~rv[::-1]
+                    if rv.any():
+                        steps = list(zip(np.where(rv, '<', '>').tolist(), ri.tolist()))
+                        rr.visit(key, steps)
+                        s = spell(steps, seq)
+                    else:
+                        ri = ri.tolist()
+                        rr.visit_ids(key, ri)
+                        s = ''.join(map(seq.__getitem__, ri))
+                    if mk is not None:
+                        rr.memo[mk] = s
+                if typ == 'spanning':
+                    mid = _member(rr.alleles, s, 'a')
+                    if w.sample == ref_sample:
+                        rr.ref = mid
+                else:
+                    mid = _member(rr.fragments, (side_of(typ, orient), s), 'f')
+                rr.n_runs[typ] += 1
+                occ_out.write('%s\t%s\t%s\t%s\t%d\t%d\t%s\n' % (key, rid, typ, orient, a, b, mid))
+    for rr in runs.values():
+        rr.memo = rr.fwd = None
+    return n_walks
+
+
 def extract(graph, regions, out_dir, vg=None, threads=4, max_internal_bp=200000, ref_sample='CHM13',
             allow_inversions=False, exit_edges=False, ref_dir=None, keep_fragments=False, trim_targets=None,
             trim_margin=20000, trim_shared=None, shared_gap=SHARED_GAP):
@@ -705,11 +931,11 @@ def extract(graph, regions, out_dir, vg=None, threads=4, max_internal_bp=200000,
     tks = None            # trim_targets: region -> TargetKmers, once the node sequences are read
     cores_out = None
     if trim_targets is not None:
-        cores_out = gzip.open(os.path.join(out_dir, 'cores.tsv.gz'), 'wt')
+        cores_out = GzipWriter(os.path.join(out_dir, 'cores.tsv.gz'), threads)
         cores_out.write('#walk\tregion\ttargets\ttype\tstatus\torient\tfirst\tend\tcontig\tstretch_start\t'
                         'stretch_end\tcore_start\tcore_end\n')
     used = None           # exit edges: the nodes that walks visit outside every run
-    occ_out = gzip.open(os.path.join(out_dir, 'occurrences.tsv.gz'), 'wt')
+    occ_out = GzipWriter(os.path.join(out_dir, 'occurrences.tsv.gz'), threads)
     occ_out.write('#walk\tregion\ttype\torient\tfirst\tend\tmember%s\n' % ('\tbefore\tafter' if exit_edges else ''))
     candidates = []       # anchor-free walks of at most max_internal_bp: possible internal fragments
     long_walks = []       # the keys of the longer anchor-free walks
@@ -807,7 +1033,11 @@ def extract(graph, regions, out_dir, vg=None, threads=4, max_internal_bp=200000,
         return cores
 
     with GfaStream(graph, vg, threads) as f:
-        for line in f:
+        if not exit_edges:
+            n_walks = anchor_pass(f, regs, runs, anchor_of, seq, occ_out, ref_sample, max_internal_bp, candidates,
+                                  long_walks, long_at)
+        # with exit edges, the pass below; without, anchor_pass has read every line
+        for line in (f if exit_edges else ()):
             t = line[0]
             if t == 'S':
                 x = line.split('\t', 3)
@@ -815,7 +1045,7 @@ def extract(graph, regions, out_dir, vg=None, threads=4, max_internal_bp=200000,
                 continue
             if t != 'W':
                 continue
-            if exit_edges and used is None:
+            if used is None:
                 max_id = max(seq) if seq else 0
                 ref_of = {c: RefIndex(index, max_id) for c, index in ref_indexes.items()}
                 used = bytearray(max(len(ri.start) for ri in ref_of.values()) if ref_of else max_id + 1)
@@ -827,72 +1057,59 @@ def extract(graph, regions, out_dir, vg=None, threads=4, max_internal_bp=200000,
             key = walk_key(w)
             hits = walk_hits(toks, anchor_of)
             if not hits:
-                if exit_edges and toks and (keep_fragments or any(on_ref(int(n)) for _, n in toks)):
+                if toks and (keep_fragments or any(on_ref(int(n)) for _, n in toks)):
                     mark_used(toks, 0, len(toks))
                 elif regs and toks:
                     if sum(len(seq[int(n)]) for _, n in toks) <= max_internal_bp:
-                        candidates.append((key, toks))
-                    elif exit_edges:
+                        candidates.append((key, w.steps))
+                    else:
                         # outside every run, so its nodes stay for it, whichever regions they are in
                         mark_used(toks, 0, len(toks))
-                    else:
-                        for _, n in toks:
-                            long_at.setdefault(int(n), len(long_walks))
-                        long_walks.append(key)
                 continue
-            if exit_edges:
-                spans = []
-                for rid, occ in hits.items():
-                    r, rr = regs[rid], runs[rid]
-                    for typ, orient, a, b, ex in region_exit_runs(toks, occ, r, ref_of[r.contig]):
-                        if typ == 'complex':
-                            rr.complex.append('%s: %s' % (key, orient))
-                            continue
-                        if tks is not None:
-                            # only the cores are runs: the rest stays on its nodes
-                            cores = trim_run(rid, rr, key, w, toks, typ, orient, a, b)
-                            for ca, cb, co in cores:
-                                record(rr, rid, key, w, toks, 'spanning', co, ca, cb)
-                                spans.append((ca, cb, rid))
-                            rr.exit_runs += bool(ex and cores)
-                            continue
-                        if keep_fragments and typ != 'spanning':
-                            # outside every run, so its nodes stay for it
-                            rr.kept_runs += 1
-                            rr.kept_run_bp += sum(len(seq[int(n)]) for _, n in toks[a:b])
-                            continue
-                        if shared is not None and a < b:
-                            a2, b2 = shared_cut(toks, a, b, shared[rid], seq, shared_gap)
-                            if a2 >= b2:
-                                # shared from end to end: it stays on its nodes
-                                rr.shared['all_shared'] += 1
-                                rr.kept_runs += 1
-                                rr.kept_run_bp += sum(len(seq[int(n)]) for _, n in toks[a:b])
-                                continue
-                            if (a2, b2) != (a, b):
-                                rr.shared['cut_runs'] += 1
-                                rr.shared['cut_bp'] += sum(len(seq[int(n)]) for _, n in toks[a:a2] + toks[b2:b])
-                                a, b = a2, b2
-                        record(rr, rid, key, w, toks, typ, orient, a, b)
-                        rr.exit_runs += bool(ex)
-                        spans.append((a, b, rid))
-                spans.sort()
-                pos = 0
-                for a, b, rid in spans:
-                    if a < pos:
-                        for x in {rid, prev}:
-                            runs[x].complex.append('%s: runs of regions %s and %s overlap' % (key, prev, rid))
-                    mark_used(toks, pos, a)
-                    pos, prev = max(pos, b), rid
-                mark_used(toks, pos, len(toks))
-                continue
+            spans = []
             for rid, occ in hits.items():
-                rr = runs[rid]
-                for typ, orient, a, b in runs_of_walk(toks, occ):
+                r, rr = regs[rid], runs[rid]
+                for typ, orient, a, b, ex in region_exit_runs(toks, occ, r, ref_of[r.contig]):
                     if typ == 'complex':
                         rr.complex.append('%s: %s' % (key, orient))
                         continue
+                    if tks is not None:
+                        # only the cores are runs: the rest stays on its nodes
+                        cores = trim_run(rid, rr, key, w, toks, typ, orient, a, b)
+                        for ca, cb, co in cores:
+                            record(rr, rid, key, w, toks, 'spanning', co, ca, cb)
+                            spans.append((ca, cb, rid))
+                        rr.exit_runs += bool(ex and cores)
+                        continue
+                    if keep_fragments and typ != 'spanning':
+                        # outside every run, so its nodes stay for it
+                        rr.kept_runs += 1
+                        rr.kept_run_bp += sum(len(seq[int(n)]) for _, n in toks[a:b])
+                        continue
+                    if shared is not None and a < b:
+                        a2, b2 = shared_cut(toks, a, b, shared[rid], seq, shared_gap)
+                        if a2 >= b2:
+                            # shared from end to end: it stays on its nodes
+                            rr.shared['all_shared'] += 1
+                            rr.kept_runs += 1
+                            rr.kept_run_bp += sum(len(seq[int(n)]) for _, n in toks[a:b])
+                            continue
+                        if (a2, b2) != (a, b):
+                            rr.shared['cut_runs'] += 1
+                            rr.shared['cut_bp'] += sum(len(seq[int(n)]) for _, n in toks[a:a2] + toks[b2:b])
+                            a, b = a2, b2
                     record(rr, rid, key, w, toks, typ, orient, a, b)
+                    rr.exit_runs += bool(ex)
+                    spans.append((a, b, rid))
+            spans.sort()
+            pos = 0
+            for a, b, rid in spans:
+                if a < pos:
+                    for x in {rid, prev}:
+                        runs[x].complex.append('%s: runs of regions %s and %s overlap' % (key, prev, rid))
+                mark_used(toks, pos, a)
+                pos, prev = max(pos, b), rid
+            mark_used(toks, pos, len(toks))
     # internal fragments: the held anchor-free walks that use a region's interior nodes
     n_flipped = 0
     node_region = {}
@@ -903,7 +1120,8 @@ def extract(graph, regions, out_dir, vg=None, threads=4, max_internal_bp=200000,
                 # exit edges can take one stretch into two regions
                 for x in (rid, other):
                     runs[x].complex.append('node %d is in the interiors of regions %s and %s' % (n, other, rid))
-    for key, toks in candidates:
+    for key, walk in candidates:
+        toks = STEP.findall(walk)
         rids = {node_region.get(int(n)) for _, n in toks} - {None}
         if not rids:
             if exit_edges:
@@ -948,8 +1166,8 @@ def extract(graph, regions, out_dir, vg=None, threads=4, max_internal_bp=200000,
                                   % (long_walks[k], max_internal_bp))
             n_long += bool(ks)
     status = collections.Counter()
-    with gzip.open(os.path.join(out_dir, 'packages.jsonl.gz'), 'wt') as pk, \
-            gzip.open(os.path.join(out_dir, 'interiors.tsv.gz'), 'wt') as it:
+    with GzipWriter(os.path.join(out_dir, 'packages.jsonl.gz'), threads) as pk, \
+            GzipWriter(os.path.join(out_dir, 'interiors.tsv.gz'), threads) as it:
         it.write('#region\tnodes%s\n' % ('\tkept' if exit_edges else ''))
         for rid in sorted(regs, key=lambda k: (regs[k].ref_start, regs[k].ref_end)):
             r, rr = regs[rid], runs[rid]
