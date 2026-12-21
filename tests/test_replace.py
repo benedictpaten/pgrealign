@@ -1,10 +1,12 @@
 """replace's pieces, and replace on a three-region graph with hand-made MSAs (no aligner needed)."""
+import collections
 import gzip
 import json
 import os
 import shutil
 import tempfile
 import unittest
+import warnings
 
 from pgrealign import extract, induce, prepare, regions, replace, verify
 from pgrealign.graph import revcomp
@@ -432,6 +434,70 @@ class TestReplace(unittest.TestCase):
                     self.assertTrue(run)
                     self.assertEqual(run, sorted(run))
                     self.assertTrue(all(a < n < b for n in run), (L, a, b, run))
+
+    def test_walks_by_arrays(self):
+        # rewrite_walk writes what rewrite_walk_steps writes, without falling back to it on a good graph;
+        # on a broken one it falls back, and fails as rewrite_walk_steps does
+        from unittest import mock
+        walks = WALKS + [('g', '1', '>5>1>11>12>13>9>31>32>30>40>41>51>49>10>5>1>11>12>9>31>32>33>30>40>41>49>10')]
+        fx = Fixture(self.d, walks=walks, paths=PATHS)
+        steps = replace.rewrite_walk_steps
+        for mode, start in (('reuse', 1000), ('dense', None), ('dense', 7)):
+            with self.subTest(mode=mode, start=start):
+                out = [os.path.join(self.d, 'out.%s.gfa' % k) for k in ('arrays', 'steps')]
+                with mock.patch.object(replace, 'rewrite_walk_steps', side_effect=steps) as fallback:
+                    a = replace.replace(fx.graph, fx.extract, fx.single_msas, out[0], id_start=start, id_mode=mode)
+                self.assertEqual(fallback.call_count, 0)
+                with mock.patch.object(replace, 'rewrite_walk', steps):
+                    b = replace.replace(fx.graph, fx.extract, fx.single_msas, out[1], id_start=start, id_mode=mode)
+                self.assertEqual(a, b)
+                self.assertGreater(a['runs_rewritten'], 10)
+                with open(out[0]) as f0, open(out[1]) as f1:
+                    self.assertEqual(f0.read(), f1.read())
+        # a run given another member, and one dropped, as a broken extract output would have them
+        occ = os.path.join(fx.extract, 'occurrences.tsv.gz')
+        with gzip.open(occ, 'rt') as f:
+            lines = f.readlines()
+        swapped = [x.replace('\ta1\n', '\ta2\n') if x.startswith('g#1#chrT#0\tR1') else x for x in lines]
+        for edited, regex in ((swapped, 'run R1 2-5 of walk g#1#chrT#0 does not spell member a2'),
+                              ([x for x in lines if not x.startswith('a#2')], 'walk a#2#chrT#0 visits node 11 of region R1')):
+            with gzip.open(occ, 'wt') as f:
+                f.writelines(edited)
+            for mode, start in (('reuse', 1000), ('dense', None)):
+                with mock.patch.object(replace, 'rewrite_walk_steps', side_effect=steps) as fallback:
+                    self.assert_fails(regex, fx.graph, fx, id_start=start, id_mode=mode)
+                self.assertEqual(fallback.call_count, 1)
+
+    def test_odd_walks_by_steps(self):
+        # walk strings that tokenize reads differently from STEP, lines without the walk field, and ids
+        # the arrays cannot hold all give what rewrite_walk_steps gives, output or error
+        def outcome(f, line, sp):
+            counts = collections.Counter()
+            try:
+                return f(line, sp, {11: 'AC', 12: 'G'}, counts), counts
+            except Exception as e:
+                return type(e), str(e)
+        steps = ['>5>11>12>9', '<9<12<11<5', '>5>11>12>9\r', '>5 >11>12>9', '>05>11>12>009', '>5>11>12>-9',
+                 '>5>11>12>+9', '>5>11>12>99999999999999999999', '>5>11>12>9x', '>5>11>12>٩', '>5>11>12',
+                 '', '>5>11>12>9 ', '>5>1 1>12>9', '>5>11>12>>9', '>5>11>12>9>', '5>11>12>9', '>5>11>12>13',
+                 '>5>11>12>\x0c9', '>5>11>12>9\x0b', '>5:11>12>9', '>5>11>12=9', '>5>11>12>9.', '>5>11\x00>12>9']
+        lines = ['W\ts\t1\tc\t0\t10\t%s\n' % x for x in steps] + [
+            'W\ts\t1\tc\t0\t10\t>5>11>12>9\tXX:Z:tag\n', 'W\ts\t1\tc\t0\n', 'W\ts\t1\tc\t0\t10\t>5>11>12>9']
+        fwd = {'s#1#c#0': [(1, 3, 'R1', 'spanning', '+', 'm')]}
+        rev = {'s#1#c#0': [(1, 3, 'R1', 'spanning', '-', 'm')]}
+        far = {5: 1, 9: 2, 13: 3, 10 ** 12: 4}
+        cases = [(None, fwd), (None, rev), (None, {}), ({5: 1, 9: 2, 13: 3}, fwd), ({5: 10, 9: 200}, rev),
+                 ({5: 1, 9: 2}, {}), (far, fwd), ({5: 1, 9: 2, 2 ** 63: 3}, fwd), ({5: 1, 9: -2}, fwd)]
+        for renumber, runs in cases:
+            sp = replace.Splice({11: 'R1', 12: 'R1'}, runs, renumber)
+            sp.seq[100], sp.walks[('R1', 'm')], sp.spelling[('R1', 'm')] = 'ACG', [100], 'ACG'
+            self.assertEqual(sp.base is None, renumber in (far, {5: 1, 9: 2, 2 ** 63: 3}))
+            for line in lines:
+                with self.subTest(renumber=renumber, runs=runs, line=line), warnings.catch_warnings():
+                    # (numpy 2.2 warns where tokenize's np.fromstring stops at a letter; later ones raise)
+                    warnings.simplefilter('ignore', DeprecationWarning)
+                    self.assertEqual(outcome(replace.rewrite_walk, line, sp),
+                                     outcome(replace.rewrite_walk_steps, line, sp))
 
     def test_several_msas_files(self):
         fx = Fixture(self.d)

@@ -58,9 +58,11 @@ import gzip
 import json
 import os
 
+import numpy as np
+
 from . import induce as induce_mod
-from .graph import GfaStream, parse_w, revcomp, walk_key, STEP
-from .extract import read_packages
+from .graph import GfaStream, Walk, parse_w, revcomp, walk_key, STEP
+from .extract import read_packages, tokenize
 
 GRAPH_NAME_TAGS = ('NM:', 'SG:', 'TL:')     # H-line tags that name the graph and relate it to others
 ORDER = 'replace needs every S and L line before the first W line, as vg convert -f writes them'
@@ -267,14 +269,90 @@ class Splice:
     - `removed`: {node: region} for the replaced interiors' nodes, in the input's ids;
     - `spelled`: the input nodes the old runs visit, which are `removed` and the interior nodes kept;
     - `runs`: {walk key: [(first, end, region, type, orient, member)]}, from read_occurrences;
-    - `renumber`: {input id: output id} for the nodes that stay, or None when they keep their ids."""
-    __slots__ = ('seq', 'edges', 'walks', 'spelling', 'removed', 'runs', 'renumber', 'spelled')
+    - `renumber`: {input id: output id} for the nodes that stay, or None when they keep their ids.
+
+    For rewrite_walk, which reads a walk's steps into arrays, the same in arrays indexed by input id -
+    `base`, with an entry at each end for the ids beyond them (index_ids): `removed_at`, whether a node
+    is removed, and with `renumber`, `tokens`, each node's step in the output as one item of bytes (a
+    void array, which gathers faster than rows): a byte left for the orientation, then its output id's
+    digits, padded with zero bytes (all zero for a node without an output id, or removed); and
+    `token_len`, its length. `checked` holds the runs found to spell their members, as (region, member,
+    orient, steps as in the W line), and `run_texts` the new steps of each (region, member, orient), as
+    written."""
+    __slots__ = ('seq', 'edges', 'walks', 'spelling', 'removed', 'runs', 'renumber', 'spelled',
+                 'base', 'removed_at', 'tokens', 'token_len', 'checked', 'run_texts')
 
     def __init__(self, removed, runs, renumber, spelled=None):
         self.seq, self.edges, self.walks, self.spelling = {}, set(), {}, {}
         self.removed, self.runs, self.renumber = removed, runs, renumber
         # the input nodes whose sequences spell the old runs: the interiors, kept nodes included
         self.spelled = removed if spelled is None else spelled
+        self.checked, self.run_texts = set(), {}
+        self.index_ids()
+
+    def index_ids(self):
+        """Make `base`, `removed_at`, `tokens` and `token_len` (see the class). For ids too far apart, or
+        too large, for such arrays, `base` is None, and rewrite_walk reads each walk a step at a time."""
+        self.base = self.removed_at = self.tokens = self.token_len = None
+        ids = self.removed if self.renumber is None else self.renumber
+        lo, hi = (min(ids), max(ids)) if ids else (0, -1)
+        base, size = lo - 1, hi - lo + 3
+        if size > 4 * len(ids) + (1 << 26) or lo <= -(1 << 62) or hi >= 1 << 62:
+            return
+        try:
+            removed = np.fromiter(self.removed, np.int64, len(self.removed))
+            if self.renumber is None:
+                removed_at = np.zeros(size, dtype=bool)
+                removed_at[removed - base] = True
+                self.removed_at = removed_at
+            else:
+                old = np.fromiter(self.renumber.keys(), np.int64, len(self.renumber)) - base
+                new = np.fromiter(self.renumber.values(), np.int64, len(self.renumber))
+                width = max(len(str(int(new.min()))), len(str(int(new.max())))) if len(new) else 1
+                tokens = np.zeros((size, width + 1), dtype=np.uint8)
+                tokens[old, 1:] = new.astype('S%d' % width).view(np.uint8).reshape(-1, width)
+                tokens[np.clip(removed - base, 0, size - 1)] = 0
+                self.tokens = tokens.view('V%d' % (width + 1)).ravel()
+                self.token_len = (np.count_nonzero(tokens, axis=1) + 1).astype(np.uint8)
+        except OverflowError:       # an id beyond int64
+            return
+        self.base = base
+
+    def index(self, ids):
+        """Input ids (an array) as indexes of the arrays of index_ids."""
+        return np.clip(ids - self.base, 0, len(self.removed_at if self.tokens is None else self.tokens) - 1)
+
+    def run_text(self, rid, mid, orient):
+        """The steps that a run of member `mid` of region `rid` becomes in its walk, as written: forward
+        for orient '+', reversed and flipped otherwise."""
+        key = (rid, mid, orient)
+        text = self.run_texts.get(key)
+        if text is None:
+            w = self.walks[(rid, mid)]
+            if orient == '+':
+                text = ''.join('>%d' % n for n in w)
+            else:
+                text = ''.join('<%d' % n for n in reversed(w))
+            self.run_texts[key] = text
+        return text
+
+    def run_spells(self, old_seq, ids, rev, rid, orient, mid):
+        """Whether the old steps `ids` and `rev` (arrays) of a run of member `mid` of region `rid` spell
+        the member's sequence, read in orientation `orient`, and its new walk does too. False also when a
+        node or the member is missing: rewrite_walk_steps then says which."""
+        if orient != '+':
+            # read backward, each step flipped, a run spells the reverse complement of what it spells forward
+            ids, rev = ids[::-1], ~rev[::-1]
+        try:
+            if rev.any():
+                old = ''.join(revcomp(old_seq[n]) if r else old_seq[n] for n, r in zip(ids.tolist(), rev.tolist()))
+            else:
+                old = ''.join(map(old_seq.__getitem__, ids.tolist()))
+            new = ''.join(map(self.seq.__getitem__, self.walks[(rid, mid)]))
+            want = self.spelling[(rid, mid)]
+        except KeyError:
+            return False
+        return new == want and old == want
 
     def add(self, rid, pkg, rg, ids):
         """Add region `rid`'s graph `rg` (region_graph), whose node -i gets the id ids[i - 1]."""
@@ -365,7 +443,114 @@ class Splice:
 
 def rewrite_walk(line, sp, old_seq, counts):
     """W line `line` with its recorded runs replaced by their members' new walks and its other steps
-    renumbered. `old_seq` holds the removed nodes' sequences, to check what each run spelled."""
+    renumbered. `old_seq` holds the removed nodes' sequences, to check what each run spelled.
+
+    It writes what rewrite_walk_steps writes, without a Python object per step: the steps are read into
+    arrays (tokenize), and those outside the runs are checked and renumbered there (Splice.index_ids). A
+    run is spelled only the first time its region, member, orientation and steps occur together (the
+    same steps spell the same sequence), and each member's new steps are formatted once. A walk in which
+    a check fails, or whose runs overlap or end beyond it, goes to rewrite_walk_steps, which says what is
+    wrong as it always has."""
+    try:
+        head, walk, tail = w_parts(line)
+    except ValueError:      # fewer than 7 fields
+        return rewrite_walk_steps(line, sp, old_seq, counts)
+    runs = sp.runs.get(walk_key(Walk(*head.split('\t')[1:6], walk))) or ()
+    if not runs and sp.renumber is None and not sp.removed:
+        return line
+    steps = read_steps(walk) if sp.base is not None else None
+    if steps is None:
+        return rewrite_walk_steps(line, sp, old_seq, counts)
+    ids, rev, starts = steps
+    n = len(ids)
+    first, end = [r[0] for r in runs], [r[1] for r in runs]
+    pos = 0
+    for a, b in zip(first, end):
+        if not pos <= a <= b:
+            return rewrite_walk_steps(line, sp, old_seq, counts)
+        pos = b
+    if pos > n:
+        return rewrite_walk_steps(line, sp, old_seq, counts)
+    if runs:
+        outside = np.ones(n, dtype=bool)
+        for a, b in zip(first, end):
+            outside[a:b] = False
+        ids_out, rev_out = ids[outside], rev[outside]
+    else:
+        ids_out, rev_out = ids, rev
+    # the text of the steps outside the runs, and where in it the steps before each run and after the
+    # last begin and end
+    gaps = (np.array([0] + end), np.array(first + [n]))
+
+    def in_line(p):
+        """Where steps `p` (an array) begin in the W line, the end of the line for p = n."""
+        return np.where(p < n, starts[np.minimum(p, n - 1)] if n else 0, len(walk))
+    if sp.renumber is None:
+        if sp.removed and sp.removed_at[sp.index(ids_out)].any():
+            return rewrite_walk_steps(line, sp, old_seq, counts)
+        if not runs:
+            return line
+        text, cut = walk, [in_line(g).tolist() for g in gaps]
+    else:
+        at = sp.index(ids_out)
+        tok = sp.tokens[at].view(np.uint8).reshape(len(at), sp.tokens.itemsize)
+        if not tok[:, 1].all():         # a removed node, or one without an S line before the walks
+            return rewrite_walk_steps(line, sp, old_seq, counts)
+        tok[:, 0] = np.where(rev_out, 60, 62)       # '<', '>'
+        text = tok.tobytes().replace(b'\0', b'').decode('ascii')
+        if not runs:
+            return ''.join((head, text, tail, '\n'))
+        offsets = np.zeros(len(at) + 1, dtype=np.int64)
+        np.cumsum(sp.token_len[at], out=offsets[1:], dtype=np.int64)
+        inside = np.cumsum([0] + [b - a for a, b in zip(first, end)])      # steps in the runs before each gap
+        cut = [offsets[g - inside].tolist() for g in gaps]
+    run_from, run_to = in_line(gaps[1][:-1]).tolist(), in_line(gaps[0][1:]).tolist()
+    parts = [head]
+    for i, (a, b, rid, typ, orient, mid) in enumerate(runs):
+        parts.append(text[cut[0][i]:cut[1][i]])
+        mk = (rid, mid, orient, walk[run_from[i]:run_to[i]])
+        if mk not in sp.checked:
+            if not sp.run_spells(old_seq, ids[a:b], rev[a:b], rid, orient, mid):
+                return rewrite_walk_steps(line, sp, old_seq, counts)
+            sp.checked.add(mk)
+        parts.append(sp.run_text(rid, mid, orient))
+    parts += (text[cut[0][-1]:cut[1][-1]], tail, '\n')
+    counts['runs_rewritten'] += len(runs)
+    counts['walks_rewritten'] += 1
+    return ''.join(parts)
+
+
+def w_parts(line):
+    """W line `line` as (its first six fields, each with the tab after it; its walk string; the fields
+    after that, each with the tab before it, without the newline): rewrite_walk_steps writes the line
+    as the first, its new walk, the last and a newline. ValueError for fewer than seven fields."""
+    p = 0
+    for _ in range(6):
+        p = line.index('\t', p) + 1
+    q = line.find('\t', p)
+    if q < 0:
+        return line[:p], line[p:-1] if line.endswith('\n') else line[p:], ''
+    return line[:p], line[p:q], line[q:].rstrip('\n')
+
+
+def read_steps(steps):
+    """tokenize(steps), if walk string `steps` is steps alone, each '<' or '>' and then 1 to 18 ASCII
+    digits, as STEP reads them; else None, for rewrite_walk_steps to read it as it always has."""
+    if not steps.isascii():
+        return None
+    try:
+        ids, rev, starts = tokenize(steps)
+    except ValueError:
+        return None
+    a = np.frombuffer(steps.encode('ascii'), dtype=np.uint8)
+    # np.fromstring, in tokenize, reads signs, spaces and more its own way (numpy 2.2 reads '9.' as 9)
+    if len(a) and (a.min() < 48 or not ((a[starts] | 2) == 62).all() or np.diff(starts, append=len(a)).max() > 19):
+        return None
+    return ids, rev, starts
+
+
+def rewrite_walk_steps(line, sp, old_seq, counts):
+    """rewrite_walk, a step at a time, with a check at each that names what is wrong."""
     w = parse_w(line)
     key = walk_key(w)
     runs = sp.runs.get(key)
