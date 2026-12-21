@@ -4,10 +4,11 @@ import random
 import shutil
 import tempfile
 import unittest
+import warnings
 from unittest import mock
 
 from pgrealign import extract, prepare, regions
-from pgrealign.graph import revcomp
+from pgrealign.graph import parse_w, revcomp
 
 # A small graph: 0 -> 1 (anchor L) -> {2, 3} -> 4 -> 5 (anchor R) -> 6, plus 7 between 2 and 4 for a
 # longer allele. Nodes:
@@ -648,6 +649,95 @@ class TestShared(unittest.TestCase):
         with gzip.open(os.path.join(x, 'cores.tsv.gz'), 'rt') as f:
             cores = {l.split('\t')[0]: l.rstrip('\n').split('\t')[1:] for l in f if not l.startswith('#')}
         self.assertEqual(cores['h6#1#chrT#0'][2:5], ['spanning', 'shared', '.'])
+
+
+class TestArrays(unittest.TestCase):
+    """anchor_pass's array forms of the steps against the per-step functions they stand for."""
+
+    def setUp(self):
+        self.rng = random.Random(7)
+
+    def walk(self, n):
+        return ''.join(self.rng.choice('<>') + str(self.rng.randrange(1, 10 ** self.rng.randint(1, 9)))
+                       for _ in range(n))
+
+    def test_tokenize(self):
+        for n in (0, 1, 5, 1000):
+            w = self.walk(n)
+            ids, rev, starts = extract.tokenize(w)
+            toks = extract.STEP.findall(w)
+            self.assertEqual(list(zip(['<' if r else '>' for r in rev.tolist()], map(str, ids.tolist()))), toks)
+            self.assertEqual([w[s] for s in starts.tolist()], [o for o, _ in toks])
+        for bad in ('12>3', '>1>>2', '>1a>2'):
+            # numpy warns of the text it could not read, then the step count does not match
+            with self.assertRaises(ValueError), warnings.catch_warnings():
+                warnings.simplefilter('ignore', DeprecationWarning)
+                extract.tokenize(bad)
+
+    def test_walk_of(self):
+        for line in ('W\ts\t1\tchr\t0\t9\t>1<2\n', 'W\ts\t1\tchr\t0\t9\t>1<2', 'W\ts\t1\tchr\t0\t9\t>1<2\tXX:Z:y\n',
+                     'W\ts\t1\tchr\t0\t9\t\n'):
+            self.assertEqual(extract.walk_of(line), parse_w(line))
+
+    def test_visit_ids(self):
+        # forward runs through visit_ids, the others through visit, against visit alone
+        for allow in (False, True):
+            a, b = extract.RegionRuns(allow), extract.RegionRuns(allow)
+            b.fwd = set()
+            for k in range(400):
+                steps = [(self.rng.choice('>>>>>>><'), self.rng.randrange(1, 60))
+                         for _ in range(self.rng.randint(0, 12))]
+                if self.rng.random() < 0.6:
+                    steps = [('>', n) for _, n in steps]
+                a.visit('w%d' % k, steps)
+                if all(o == '>' for o, _ in steps):
+                    b.visit_ids('w%d' % k, [n for _, n in steps])
+                else:
+                    b.visit('w%d' % k, steps)
+                self.assertEqual((list(a.interior.items()), a.complex, a.both_ways),
+                                 (list(b.interior.items()), b.complex, b.both_ways))
+                self.assertEqual(b.fwd, {n for n, w in b.interior.items() if w & extract.FWD})
+
+    def test_gzip_writer(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        text = ''.join('line %d %s\n' % (i, 'ACGT' * (i % 50)) for i in range(5000))
+        lines = text.splitlines(keepends=True)
+        # writes of a line each, of the whole text at once, and of lines and long pieces in turn
+        mixed = [x for k in range(0, 5000, 100) for x in lines[k:k + 50] + [''.join(lines[k + 50:k + 100])]]
+        for k, (threads, block, writes) in enumerate(((1, 1 << 24, lines), (3, 1000, lines), (2, 7, lines),
+                                                      (1, 1000, [text]), (3, 999, [text]), (2, 4096, mixed),
+                                                      (1, len(text), [text]), (2, 1000, ['', text, '']))):
+            p = os.path.join(d, 'x%d.gz' % k)
+            with extract.GzipWriter(p, threads, block=block) as f:
+                for x in writes:
+                    f.write(x)
+            with gzip.open(p, 'rt') as f:
+                self.assertEqual(f.read(), text)
+        p = os.path.join(d, 'empty.gz')
+        extract.GzipWriter(p, 2).close()
+        with gzip.open(p, 'rt') as f:
+            self.assertEqual(f.read(), '')
+
+    def test_memo_and_blocks(self):
+        # whether runs are looked up or spelled, and how the files are cut into members, changes nothing
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        g = os.path.join(d, 'g.gfa')
+        with open(g, 'w') as f:
+            f.write(gfa(WALKS + WALKS[1:3]))
+        outs = []
+        for memo, block, threads in ((256, 1 << 24, 1), (0, 1 << 24, 1), (1, 7, 3)):
+            with mock.patch.multiple(extract, MEMO_STEPS=memo, GZIP_BLOCK=block):
+                x = os.path.join(d, 'x%d' % memo)
+                extract.extract(g, [REGION], x, threads=threads)
+            files = {}
+            for name in ('packages.jsonl.gz', 'occurrences.tsv.gz', 'interiors.tsv.gz'):
+                with gzip.open(os.path.join(x, name), 'rt') as f:
+                    files[name] = f.read()
+            outs.append(files)
+        self.assertEqual(outs[0], outs[1])
+        self.assertEqual(outs[0], outs[2])
 
 
 if __name__ == '__main__':
