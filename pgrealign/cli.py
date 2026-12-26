@@ -163,20 +163,24 @@ def cmd_realign(a):
     if a.plan:
         _print(realign.plan(a.packages, select=a.select, shard=(i, n), max_cells=a.max_cells, centre=a.centre,
                             max_work=a.max_work, max_excess=a.max_excess or None, jobs=a.jobs,
-                            max_memory=a.max_memory))
+                            max_memory=a.max_memory, aligner=a.aligner))
         return
     if not a.out:
         sys.exit('pgrealign realign: -o/--out is required, unless with --plan')
     scores = scores_of(a)
     summary = realign.run(a.packages, a.out, select=a.select, shard=(i, n), jobs=a.jobs, max_memory=a.max_memory,
                           abpoa=a.abpoa, max_cells=a.max_cells, scores=scores, min_share=a.min_share,
-                          centre=a.centre, max_work=a.max_work, max_excess=a.max_excess or None)
+                          centre=a.centre, max_work=a.max_work, max_excess=a.max_excess or None,
+                          aligner=a.aligner, plegma=a.plegma, aligner_threads=a.aligner_threads)
+    aligner_params = ({'aligner': a.aligner, **({'aligner_threads': a.aligner_threads} if a.aligner_threads != 1 else {})}
+                      if a.aligner != 'abpoa' else {})
     provenance.write_manifest(a.out, 'realign', {'packages': a.packages},
                               {'method': 'medoid_star', 'select': a.select, 'shard': a.shard,
                                'max_cells': a.max_cells, 'max_memory': a.max_memory,
                                'scores': ' '.join(scores.flags()), 'min_share': a.min_share, 'centre': a.centre,
-                               'max_work': a.max_work, 'max_excess': a.max_excess},
-                              tools=_tools(a, 'abpoa'), extra={'summary': summary}, started=started)
+                               'max_work': a.max_work, 'max_excess': a.max_excess, **aligner_params},
+                              tools=_tools(a, 'plegma' if a.aligner == 'plegma' else 'abpoa'),
+                              extra={'summary': summary}, started=started)
     _print(summary)
 
 
@@ -218,13 +222,17 @@ def cmd_qc(a):
     scores = scores_of(a)
     summary = qc.run(a.extract, a.msas, a.out, pairs=a.pairs, refs=a.refs, sample=a.sample, jobs=a.jobs,
                      abpoa=a.abpoa, scores=scores, ref_sample=a.ref_sample, max_cells=a.max_cells,
-                     graph=a.graph, vg=a.vg, threads=a.threads, max_memory=a.max_memory)
+                     graph=a.graph, vg=a.vg, threads=a.threads, max_memory=a.max_memory,
+                     aligner=a.aligner, plegma=a.plegma, aligner_threads=a.aligner_threads)
     inputs = {'msas': a.msas, **({'graph': a.graph} if a.graph else {})}
+    aligner_name = 'plegma' if a.aligner == 'plegma' else 'abpoa'
+    aligner_params = ({'aligner': a.aligner, **({'aligner_threads': a.aligner_threads} if a.aligner_threads != 1 else {})}
+                      if a.aligner != 'abpoa' else {})
     provenance.write_manifest(a.out, 'qc', inputs,
                               {'extract': a.extract, 'pairs': a.pairs, 'refs': a.refs, 'sample': a.sample,
                                'scores': ' '.join(scores.flags()), 'max_cells': a.max_cells,
-                               'max_memory': a.max_memory},
-                              tools=_tools(a, 'abpoa', 'vg') if a.graph else _tools(a, 'abpoa'),
+                               'max_memory': a.max_memory, **aligner_params},
+                              tools=_tools(a, aligner_name, 'vg') if a.graph else _tools(a, aligner_name),
                               extra={'summary': summary}, started=started)
     _print(summary)
 
@@ -237,6 +245,7 @@ def cmd_run(a):
                                   min_share=a.min_share, centre=a.centre, max_work=a.max_work,
                                   max_excess=a.max_excess or None, max_internal_bp=a.max_internal_bp,
                                   id_start=a.id_start, do_qc=not a.no_qc, max_memory=a.max_memory,
+                                  aligner=a.aligner, plegma=a.plegma, aligner_threads=a.aligner_threads,
                                   log=lambda m: print(m, file=sys.stderr))
     _print(summary)
 
@@ -273,7 +282,7 @@ def main(argv=None):
     from .catalog import ARRAY_HOR_IDENTITY as catalog_hor_identity
     from .memory import default_gb
     from .prepare import DROP_SAMPLES
-    from .realign import CENTRES, MAX_ALIGNMENT, MAX_CELLS, MAX_EXCESS, MAX_WORK, MIN_SHARE
+    from .realign import ALIGNERS, CENTRES, MAX_ALIGNMENT, MAX_CELLS, MAX_EXCESS, MAX_WORK, MIN_SHARE
     from .star import SCORES
     from .targets import GAP as targets_gap
     from .targets import MAX_SPAN as targets_max_span
@@ -459,7 +468,12 @@ def main(argv=None):
                    help='the memory the regions aligned at once may need in all, by their estimates; it decides only '
                         'how many run at once, and realign stops before starting if a region it would align alone '
                         "needs more [half the machine's: %.1f]" % default_memory)
+    c.add_argument('--aligner', choices=ALIGNERS, default='abpoa',
+                   help='sequence aligner backend: abpoa or plegma [abpoa]')
     c.add_argument('--abpoa', default='abpoa', help='abPOA binary [abpoa on PATH]')
+    c.add_argument('--plegma', default='plegma', help='plegma binary [plegma on PATH]')
+    c.add_argument('--aligner-threads', type=int, default=1,
+                   help='threads passed to plegma per region [1]')
     c.add_argument('--centre', choices=CENTRES, default='ref',
                    help="the allele every other is aligned to: the reference allele, where the region has one and "
                         "--max-excess allows, or the medoid [ref]")
@@ -526,7 +540,12 @@ def main(argv=None):
                         'how many run at once, and qc stops before starting if a region alone needs more '
                         "[half the machine's: %.1f]" % default_memory)
     c.add_argument('-t', '--threads', type=int, default=4, help='threads for vg convert, with --graph [4]')
+    c.add_argument('--aligner', choices=ALIGNERS, default='abpoa',
+                   help='sequence aligner backend: abpoa or plegma [abpoa]')
     c.add_argument('--abpoa', default='abpoa', help='abPOA binary [abpoa on PATH]')
+    c.add_argument('--plegma', default='plegma', help='plegma binary [plegma on PATH]')
+    c.add_argument('--aligner-threads', type=int, default=1,
+                   help='threads passed to plegma per region [1]')
     vg_arg(c)
     c.set_defaults(func=cmd_qc)
 
@@ -552,7 +571,12 @@ def main(argv=None):
     c.add_argument('--max-internal-bp', type=int, default=200000, help='as for extract [200000]')
     c.add_argument('--id-start', type=int, help="replace's first node id [the contig's smallest id]")
     c.add_argument('--no-qc', action='store_true', help='skip the qc stage')
+    c.add_argument('--aligner', choices=ALIGNERS, default='abpoa',
+                   help='sequence aligner backend: abpoa or plegma [abpoa]')
     c.add_argument('--abpoa', default='abpoa', help='abPOA binary [abpoa on PATH]')
+    c.add_argument('--plegma', default='plegma', help='plegma binary [plegma on PATH]')
+    c.add_argument('--aligner-threads', type=int, default=1,
+                   help='threads passed to plegma per region [1]')
     vg_arg(c)
     c.set_defaults(func=cmd_run)
 

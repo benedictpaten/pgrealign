@@ -153,7 +153,10 @@ Options that control the same thing in several stages:
 | option | stages | controls |
 |---|---|---|
 | `--vg` | targets, prepare, regions, extract, replace, verify, run, merge | the vg binary |
+| `--aligner` | realign, qc, run | aligner backend: `abpoa` (default) or `plegma` |
 | `--abpoa` | realign, qc, run | the abPOA binary |
+| `--plegma` | realign, qc, run | the plegma binary (used when `--aligner plegma`) |
+| `--aligner-threads` | realign, qc, run | threads passed to plegma per region (default 1) |
 | `-t`, `--threads` | targets, prepare, extract, replace, run | threads for vg; `extract` also compresses its outputs in that many threads |
 | `-j`, `--jobs` | catalog, arrays, realign, qc, run | the most work done in parallel |
 | `--max-memory` | realign, qc, run | the memory, in GB, that the regions worked on at once may need in all; it decides only how many run at once ([Memory](#memory)) |

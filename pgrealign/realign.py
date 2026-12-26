@@ -71,11 +71,12 @@ import os
 import time
 
 from . import memory
-from .star import Abpoa, RealignError, SCORES, TooBig, band_width, star_msa
+from .star import Abpoa, Plegma, RealignError, SCORES, TooBig, band_width, star_msa
 
 MAX_CELLS = 450_000_000
 MAX_TOTAL_BP = 40_000_000     # choosing the centre holds every allele's k-mer counts: KMER_BYTES per base
 CENTRES = ('ref', 'medoid')
+ALIGNERS = ('abpoa', 'plegma')
 ESTIMATE_PAGE = memory.ESTIMATE_PAGE     # the page size peak_bytes assumes: macOS on Apple silicon's, 4x Linux's
 # Of the 1.12 million regions realigned in the HPRC CHM13 graph, MIN_SHARE 0.5 refuses 2,794 (0.6% of their
 # span): every region of the chrX and chr15 loci where unrelated or inverted alleles had been threaded
@@ -131,10 +132,20 @@ def long_pair_cells(n, m, max_cells=MAX_CELLS):
     return banded_cells(n, m, band_width(n, m, max_cells))
 
 
-def pair_cells(n, m, max_cells=MAX_CELLS):
+def _check_aligner(aligner):
+    if aligner not in ALIGNERS:
+        raise ValueError('aligner must be one of %s, not %r' % (', '.join(ALIGNERS), aligner))
+
+
+def pair_cells(n, m, max_cells=MAX_CELLS, aligner='abpoa'):
     """About how many cells aligning a sequence of `m` bases to one of `n` fills: the product of the two
-    lengths, or long_pair_cells where that exceeds `max_cells`."""
-    return n * m if n * m <= max_cells else long_pair_cells(n, m, max_cells)
+    lengths, or long_pair_cells (abPOA) / max_cells (plegma self-pinning) where that exceeds `max_cells`."""
+    _check_aligner(aligner)
+    if n * m <= max_cells:
+        return n * m
+    if aligner == 'plegma':
+        return max_cells
+    return long_pair_cells(n, m, max_cells)
 
 
 def excess(pkg, aid):
@@ -194,95 +205,113 @@ def _slots(c, others):
     return sorted((n - c for n in others if n > c), reverse=True)
 
 
-def work(pkg, centre='ref', max_cells=MAX_CELLS, max_excess=MAX_EXCESS):
+def work(pkg, centre='ref', max_cells=MAX_CELLS, max_excess=MAX_EXCESS, aligner='abpoa'):
     """About how many cells of dynamic-programming matrices aligning `pkg` fills, the measure of its run time
     (docs/method.md): each allele and fragment aligned to the centre, the product of the two lengths, or
-    long_pair_cells where that exceeds `max_cells`; and the insertion slots, each member's excess over the
-    centre aligned, banded, to the longest such (_slots). Around a medoid, which is not known in advance,
-    the longest allele stands in for it, and the slots, like choosing the medoid, are not counted."""
+    long_pair_cells (abPOA) / max_cells (plegma) where that exceeds `max_cells`; and the insertion slots, each
+    member's excess over the centre aligned, banded, to the longest such (_slots). Around a medoid, which is
+    not known in advance, the longest allele stands in for it, and the slots, like choosing the medoid, are
+    not counted."""
+    _check_aligner(aligner)
     c, others, cid = _centre_and_others(pkg, centre, max_excess)
-    total = sum(pair_cells(c, n, max_cells) for n in others if c and n)
-    if cid is not None:
+    total = sum(pair_cells(c, n, max_cells, aligner) for n in others if c and n)
+    if cid is not None and aligner == 'abpoa':
         slots = _slots(c, others)
         total += sum(banded_cells(slots[0], e) for e in slots[1:])
+    elif cid is not None:
+        slots = _slots(c, others)
+        total += sum(min(banded_cells(slots[0], e), max_cells) for e in slots[1:])
     return total
 
 
-def largest_alignment(pkg, centre='ref', max_cells=MAX_CELLS, max_excess=MAX_EXCESS):
+def largest_alignment(pkg, centre='ref', max_cells=MAX_CELLS, max_excess=MAX_EXCESS, aligner='abpoa'):
     """About how many cells the largest of `pkg`'s alignments fills: its alignments to the centre
     (pair_cells), and around a reference centre the slots' as `work` takes them. Around a medoid, which is
     not known in advance, any two of its alleles and fragments in either order, and the longest sequence
     banded against one of the same length, the bound taken for the slots."""
+    _check_aligner(aligner)
     c, others, cid = _centre_and_others(pkg, centre, max_excess)
     if cid is None:
         aligned = sorted(set([c] + others))
         longest = max(aligned, default=0)
-        return max([pair_cells(n, m, max_cells) for n in aligned for m in aligned if n and m] +
-                   [banded_cells(longest)], default=0)
+        slot_cap = min(banded_cells(longest), max_cells) if aligner == 'plegma' else banded_cells(longest)
+        return max([pair_cells(n, m, max_cells, aligner) for n in aligned for m in aligned if n and m] +
+                   [slot_cap], default=0)
     slots = _slots(c, others)
-    return max([pair_cells(c, n, max_cells) for n in others if c and n] +
-               [banded_cells(slots[0], e) for e in slots[1:]], default=0)
+    slot_cells = [min(banded_cells(slots[0], e), max_cells) if aligner == 'plegma' else banded_cells(slots[0], e)
+                  for e in slots[1:]]
+    return max([pair_cells(c, n, max_cells, aligner) for n in others if c and n] + slot_cells, default=0)
 
 
-def seconds(pkg, centre='ref', max_cells=MAX_CELLS, max_excess=MAX_EXCESS):
+def seconds(pkg, centre='ref', max_cells=MAX_CELLS, max_excess=MAX_EXCESS, aligner='abpoa'):
     """An estimate of the seconds realign_package takes for `pkg`, from its work."""
-    return REGION_SECONDS + work(pkg, centre, max_cells, max_excess) / CELLS_PER_SECOND
+    return REGION_SECONDS + work(pkg, centre, max_cells, max_excess, aligner) / CELLS_PER_SECOND
 
 
-def peak_bytes(pkg, max_cells=MAX_CELLS, page=ESTIMATE_PAGE, centre='ref', max_excess=MAX_EXCESS):
+def peak_bytes(pkg, max_cells=MAX_CELLS, page=ESTIMATE_PAGE, centre='ref', max_excess=MAX_EXCESS, aligner='abpoa'):
     """An upper bound in practice on the memory, in bytes, that realign_package takes for `pkg`: memory.BASE;
-    the k-mer counts the region's alleles take, which the worker may still hold while abPOA runs; and abPOA's
-    worst alignment. Around a reference centre, whose alignments are known in advance, that is the worst of
-    its alignments to the centre and of the slots' as `work` takes them. Around a medoid, which is not known,
-    it is the worst pair of the region's alleles and fragments in either order (memory.any_pair_bytes), or
-    the longest sequence banded against one of the same length, the bound taken for the slots. A region
-    that realign_package refuses for its size before aligning anything takes memory.BASE. The page size is
-    fixed, ESTIMATE_PAGE, so the estimate is the same on every machine."""
+    the k-mer counts the region's alleles take, which the worker may still hold while the aligner runs; and
+    the aligner's worst alignment. Around a reference centre, whose alignments are known in advance, that is
+    the worst of its alignments to the centre and of the slots' as `work` takes them. Around a medoid, which
+    is not known, it is the worst pair of the region's alleles and fragments in either order. A region that
+    realign_package refuses for its size before aligning anything takes memory.BASE. The page size is fixed,
+    ESTIMATE_PAGE, so the estimate is the same on every machine."""
+    _check_aligner(aligner)
     alleles = [len(a['seq']) for a in pkg['alleles']]
     if not alleles or sum(alleles) > MAX_TOTAL_BP or \
-            largest_alignment(pkg, centre, max_cells, max_excess) > MAX_ALIGNMENT * max_cells:
+            largest_alignment(pkg, centre, max_cells, max_excess, aligner) > MAX_ALIGNMENT * max_cells:
         return memory.BASE
     c, others, cid = _centre_and_others(pkg, centre, max_excess)
+    if aligner == 'plegma':
+        if cid is None:
+            aligned = [c] + others
+            worst = max((memory.plegma_bytes(n, m, max_cells) for n in aligned for m in aligned if n and m), default=0)
+        else:
+            worst = max((memory.plegma_bytes(c, n, max_cells) for n in others if c and n), default=0)
+        return memory.BASE + KMER_BYTES * sum(alleles) + COMPARE_BYTES * max(alleles) + worst
     if cid is None:
         aligned = [c] + others                  # every allele, and the fragments found in none
         longest = max(aligned)
-        aligner = max(memory.any_pair_bytes(aligned, max_cells, page), memory.abpoa_bytes(longest, longest, True, page))
+        mem = max(memory.any_pair_bytes(aligned, max_cells, page), memory.abpoa_bytes(longest, longest, True, page))
     else:
         slots = _slots(c, others)
-        aligner = max([memory.pair_bytes(c, n, max_cells, page) for n in others if c and n] +
-                      [memory.abpoa_bytes(slots[0], e, True, page) for e in slots[1:]], default=0)
-    return memory.BASE + KMER_BYTES * sum(alleles) + COMPARE_BYTES * max(alleles) + aligner
+        mem = max([memory.pair_bytes(c, n, max_cells, page) for n in others if c and n] +
+                  [memory.abpoa_bytes(slots[0], e, True, page) for e in slots[1:]], default=0)
+    return memory.BASE + KMER_BYTES * sum(alleles) + COMPARE_BYTES * max(alleles) + mem
 
 
-def _refusal(pkg, max_cells, centre, max_work, max_excess=MAX_EXCESS):
+def _refusal(pkg, max_cells, centre, max_work, max_excess=MAX_EXCESS, aligner='abpoa'):
     """(the limit `pkg` exceeds, why), or None: see refusal."""
+    _check_aligner(aligner)
     lens = [len(a['seq']) for a in pkg['alleles']]
     if not lens:
         return None             # no_alleles, in realign_package
     if sum(lens) > MAX_TOTAL_BP:
         return 'max_total_bp', 'its alleles hold %d bp in all, more than %d' % (sum(lens), MAX_TOTAL_BP)
-    big = largest_alignment(pkg, centre, max_cells, max_excess)
+    big = largest_alignment(pkg, centre, max_cells, max_excess, aligner)
     if big > MAX_ALIGNMENT * max_cells:
         return 'max_cells', 'one of its alignments would fill about %.3g cells, more than %d times max_cells %d' % (
             big, MAX_ALIGNMENT, max_cells)
-    w = work(pkg, centre, max_cells, max_excess)
+    w = work(pkg, centre, max_cells, max_excess, aligner)
     if max_work and w > max_work:
         return 'max_work', 'aligning it takes about %.3g cells, more than max_work %.3g' % (w, max_work)
     return None
 
 
-def refusal(pkg, max_cells=MAX_CELLS, centre='ref', max_work=MAX_WORK, max_excess=MAX_EXCESS):
+def refusal(pkg, max_cells=MAX_CELLS, centre='ref', max_work=MAX_WORK, max_excess=MAX_EXCESS, aligner='abpoa'):
     """Why `pkg` is too big to align, from the package alone (see the module docstring), or None."""
-    r = _refusal(pkg, max_cells, centre, max_work, max_excess)
+    r = _refusal(pkg, max_cells, centre, max_work, max_excess, aligner)
     return r and r[1]
 
 
 def realign_package(pkg, abpoa='abpoa', max_cells=MAX_CELLS, workdir=None, scores=SCORES, min_share=MIN_SHARE,
-                    centre='ref', max_work=MAX_WORK, max_excess=MAX_EXCESS):
+                    centre='ref', max_work=MAX_WORK, max_excess=MAX_EXCESS, aligner='abpoa', plegma='plegma',
+                    aligner_threads=1):
     """The star alignment of one region package, as the dict described in the module docstring.
-    `min_share` 0 or None aligns the region however little its alleles share with the centre; `max_work` 0 or
-    None sets no limit on its work. A failure of the machine gives one of the statuses MACHINE_FAILURES, which
-    `run` does not record."""
+    `aligner` is 'abpoa' (the default) or 'plegma'. `min_share` 0 or None aligns the region however little its
+    alleles share with the centre; `max_work` 0 or None sets no limit on its work. A failure of the machine
+    gives one of the statuses MACHINE_FAILURES, which `run` does not record."""
+    _check_aligner(aligner)
     t0 = time.time()
     res = {'id': pkg['id'], 'method': 'medoid_star'}
     alleles = [(a['id'], a['seq'], a['weight']) for a in pkg['alleles']]
@@ -291,10 +320,12 @@ def realign_package(pkg, abpoa='abpoa', max_cells=MAX_CELLS, workdir=None, score
         res.update(status='no_alleles', message='no spanning allele to align', seconds=0.0)
         return res
     try:
-        why = refusal(pkg, max_cells, centre, max_work, max_excess)
+        why = refusal(pkg, max_cells, centre, max_work, max_excess, aligner)
         if why:
             raise TooBig(why)
-        with Abpoa(abpoa, scores, workdir) as align:
+        ctx = (Plegma(plegma, scores, max_cells=max_cells, threads=aligner_threads, workdir=workdir)
+               if aligner == 'plegma' else Abpoa(abpoa, scores, workdir))
+        with ctx as align:
             msa = star_msa(alleles, fragments, align=align, centre=centre_of(pkg, centre, max_excess),
                            max_cells=max_cells, min_share=min_share, scores=scores)
         rows = msa.rows
@@ -346,7 +377,7 @@ def _shard(packages_path, select, shard, skipped):
 
 
 def plan(packages_path, select='any', shard=(0, 1), max_cells=MAX_CELLS, centre='ref', max_work=MAX_WORK,
-         max_excess=MAX_EXCESS, jobs=1, max_memory=None):
+         max_excess=MAX_EXCESS, jobs=1, max_memory=None, aligner='abpoa'):
     """What `run` would do with the same packages, limits, `jobs` and `max_memory`, decided from the packages
     alone, without aligning anything: the number of regions it would align (`admitted`), and leave too_big,
     by the limit each exceeds (`too_big`); their `work` in all; `need_gb`, the largest admitted region's
@@ -356,18 +387,19 @@ def plan(packages_path, select='any', shard=(0, 1), max_cells=MAX_CELLS, centre=
     regions' estimates in all."""
     skipped, too_big = collections.Counter(), collections.Counter()
     admitted, cells, need, largest, costs, secs = 0, 0, 0, None, [], []
+    _check_aligner(aligner)
     for p in _shard(packages_path, select, shard, skipped):
-        r = _refusal(p, max_cells, centre, max_work, max_excess)
+        r = _refusal(p, max_cells, centre, max_work, max_excess, aligner)
         if r:
             too_big[r[0]] += 1
             continue
         admitted += 1
-        cells += work(p, centre, max_cells, max_excess)
-        b = peak_bytes(p, max_cells, centre=centre, max_excess=max_excess)
+        cells += work(p, centre, max_cells, max_excess, aligner)
+        b = peak_bytes(p, max_cells, centre=centre, max_excess=max_excess, aligner=aligner)
         if b > need:
             need, largest = b, p['id']
         costs.append(b)
-        secs.append(seconds(p, centre, max_cells, max_excess))
+        secs.append(seconds(p, centre, max_cells, max_excess, aligner))
     wall = memory.schedule_seconds(costs, secs, jobs, max(memory.budget(max_memory), need))
     return {'admitted': admitted, 'too_big': dict(too_big), 'skipped': dict(skipped), 'work': cells,
             'need_gb': math.ceil(need / memory.GB * 100) / 100, 'largest': largest,
@@ -392,7 +424,9 @@ def run(packages_path, out_path, select='any', shard=(0, 1), jobs=1, max_memory=
     partial = out_path + '.partial'
     max_cells, centre = kw.get('max_cells', MAX_CELLS), kw.get('centre', 'ref')
     max_excess = kw.get('max_excess', MAX_EXCESS)
-    limits = (kw.get('max_work', MAX_WORK), max_excess)
+    aligner = kw.get('aligner', 'abpoa')
+    _check_aligner(aligner)
+    limits = (kw.get('max_work', MAX_WORK), max_excess, aligner)
     # each region's result is held as its compressed line, which is also its member in the partial file
     held = {r['id']: r for r in (read_partial(partial) if os.path.exists(partial) else ())}
     done, brief, refused = {}, {}, {}
@@ -415,7 +449,7 @@ def run(packages_path, out_path, select='any', shard=(0, 1), jobs=1, max_memory=
             if rid in done:
                 f.write(done[rid])
     os.replace(partial + '.tmp', partial)
-    need = [peak_bytes(p, max_cells, centre=centre, max_excess=max_excess) for p in todo]
+    need = [peak_bytes(p, max_cells, centre=centre, max_excess=max_excess, aligner=aligner) for p in todo]
     over = [k for k in range(len(todo)) if need[k] > limit]
     if over:
         k = max(over, key=lambda k: need[k])
@@ -438,11 +472,12 @@ def run(packages_path, out_path, select='any', shard=(0, 1), jobs=1, max_memory=
         peak = memory.run_within(functools.partial(realign_package, **kw), todo, need, jobs, limit,
                                  lambda i, r: take(r))
     if failed:
+        hint = ('more memory' if aligner == 'plegma' else
+                'more memory, or with an abPOA that does not reserve its matrices whole (the one cactus builds)')
         raise RuntimeError('this machine failed to align %d regions (%s), among them %s: %s. Run realign again with '
-                           'more memory, or with an abPOA that does not reserve its matrices whole (the one cactus '
-                           'builds), and it resumes from %s.' % (
+                           '%s, and it resumes from %s.' % (
                                len(failed), ', '.join(sorted({r['status'] for r in failed})), failed[0]['id'],
-                               failed[0]['message'][-160:], partial))
+                               failed[0]['message'][-160:], hint, partial))
     # concatenated gzip members are one valid gzip file
     with open(out_path + '.tmp', 'wb') as out:
         for rid in order:
