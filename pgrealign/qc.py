@@ -64,7 +64,7 @@ from . import memory
 from .extract import flip, read_packages
 from .graph import STEP, GfaStream, parse_w, walk_key
 from .realign import MAX_ALIGNMENT, pair_cells
-from .star import Abpoa, SCORES, align_pair
+from .star import Abpoa, Plegma, SCORES, align_pair
 
 FIELDS = ['id', 'alleles', 'longest', 'sequence', 'pair_tp', 'pair_opt', 'pair_msa', 'ref_tp', 'ref_opt',
           'ref_msa', 'ref_sv', 'ref_sv_opt', 'forced', 'forced_opt', 'banded', 'skipped']
@@ -260,7 +260,10 @@ def summarise(rows):
 
 def _one(args):
     pkg, rows, graph, kw = args
-    with Abpoa(kw['abpoa'], kw['scores'], workdir=kw['workdir']) as align:
+    ctx = (Plegma(kw['plegma'], kw['scores'], max_cells=kw['max_cells'], threads=kw['aligner_threads'],
+                  workdir=kw['workdir'])
+           if kw['aligner'] == 'plegma' else Abpoa(kw['abpoa'], kw['scores'], workdir=kw['workdir']))
+    with ctx as align:
         return region_qc(pkg, rows, align, kw['pairs'], kw['refs'], kw['max_cells'], graph, kw['scores'])
 
 
@@ -323,7 +326,7 @@ def reference_alleles(occurrences_path, ref_sample):
 
 def run(extract_dir, msas_path, out_path, pairs=20, refs=20, sample=None, jobs=1, abpoa='abpoa',
         scores=SCORES, workdir=None, ref_sample='CHM13', max_cells=450_000_000, graph=None, vg=None, threads=4,
-        max_memory=None):
+        max_memory=None, aligner='abpoa', plegma='plegma', aligner_threads=1):
     """Measure every region realign made `ok` (or a fixed random `sample` of them) and write the TSV and
     its summary. `extract_dir` is extract's output directory, and `graph`, if given, the graph extract
     read (GBZ or GFA), whose own alignment is then measured too. A pair that `compared` excludes is not
@@ -348,7 +351,8 @@ def run(extract_dir, msas_path, out_path, pairs=20, refs=20, sample=None, jobs=1
         for p in todo:
             p.setdefault('ref', ref.get(p['id']))
     walks = graph_walks(extract_dir, graph, {p['id'] for p in todo}, vg, threads) if graph else {}
-    kw = {'pairs': pairs, 'refs': refs, 'abpoa': abpoa, 'scores': scores, 'workdir': workdir, 'max_cells': max_cells}
+    kw = {'pairs': pairs, 'refs': refs, 'abpoa': abpoa, 'scores': scores, 'workdir': workdir, 'max_cells': max_cells,
+          'aligner': aligner, 'plegma': plegma, 'aligner_threads': aligner_threads}
     need = [peak_bytes(p, msas[p['id']], pairs, refs, max_cells, bool(graph)) for p in todo]
     over = [k for k in range(len(todo)) if need[k] > limit]
     if over:

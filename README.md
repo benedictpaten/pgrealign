@@ -39,7 +39,8 @@ names the binary:
   reads a GBZ, vg's compressed format for a graph and its paths, or a graph in another of vg's
   formats, and in replace when it reads or writes one;
 - abPOA, a partial-order sequence aligner (`--abpoa`), version 1.5 or later (1.5.7 is tested), in
-  realign, qc and run;
+  realign, qc and run; or optionally plegma (`--aligner plegma`, `--plegma`, `--aligner-threads`),
+  which runs `plegma ref` in-process via a sibling `libplegma.so`/`.dylib` when present or as a subprocess;
 - a C compiler, for `catalog --reference` and `arrays`, which compile their repeat finders on first
   use, trfind and, with `--strf`, strf, unless `--trfind` and `--strf` name ones built elsewhere
   ([docs/reference.md](docs/reference.md#catalog) says which compiler and where the build is kept);

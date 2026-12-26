@@ -53,6 +53,7 @@ Every row spells its input exactly, and every row has the same length; `star_msa
 in the returned rows.
 """
 import collections
+import ctypes
 import os
 import shutil
 import subprocess
@@ -280,6 +281,242 @@ class Abpoa:
             return [[rows['s%d_%d' % (g, i)].upper() for i in range(len(seqs))] for g, seqs in enumerate(groups)]
         except KeyError:
             raise AlignerFailed('abPOA returned %d rows for %d sequences' % (len(rows), n))
+
+
+
+class _PlegmaRefOptions(ctypes.Structure):
+    """Exact mirror of `plegma_ref_options` in plegma's `capi/plegma.h`."""
+    _fields_ = [
+        ('size', ctypes.c_uint32),
+        ('preset', ctypes.c_int32),
+        ('match', ctypes.c_int32),
+        ('mismatch', ctypes.c_int32),
+        ('gap_open1', ctypes.c_int32),
+        ('gap_extend1', ctypes.c_int32),
+        ('gap_open2', ctypes.c_int32),
+        ('gap_extend2', ctypes.c_int32),
+        ('fallback', ctypes.c_int32),
+        ('fragment_global', ctypes.c_int32),
+        ('threads', ctypes.c_int32),
+        ('reserved', ctypes.c_int32),
+        ('max_memory', ctypes.c_size_t),
+        ('max_exact_cells', ctypes.c_size_t),
+    ]
+
+
+_PLEGMA_REQUIRED = (
+    'plegma_ref_options_init',
+    'plegma_ref_msa_ex',
+    'plegma_result_parts',
+    'plegma_result_sequence',
+    'plegma_result_error',
+    'plegma_result_free',
+)
+
+
+def _load_libplegma(exe='plegma', lib=None):
+    """Loads `libplegma` next to `exe` (or at explicit path `lib`), returning `(cdll, path)` or `None`."""
+    candidates = []
+    if lib is False:
+        return None
+    if lib:
+        candidates.append(lib)
+    else:
+        found = shutil.which(exe)
+        if not found:
+            return None
+        real = os.path.realpath(found)
+        d = os.path.dirname(real)
+        for name in ('libplegma.so', 'libplegma.dylib'):
+            candidates.append(os.path.join(d, name))
+            candidates.append(os.path.join(os.path.dirname(d), 'lib', name))
+    for path in candidates:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            cdll = ctypes.CDLL(path)
+            if not all(hasattr(cdll, sym) for sym in _PLEGMA_REQUIRED):
+                continue
+            cdll.plegma_ref_options_init.argtypes = [ctypes.POINTER(_PlegmaRefOptions)]
+            cdll.plegma_ref_options_init.restype = None
+            cdll.plegma_ref_msa_ex.argtypes = [
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(_PlegmaRefOptions),
+            ]
+            cdll.plegma_ref_msa_ex.restype = ctypes.c_void_p
+            cdll.plegma_result_parts.argtypes = [ctypes.c_void_p]
+            cdll.plegma_result_parts.restype = ctypes.c_size_t
+            cdll.plegma_result_sequence.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+            cdll.plegma_result_sequence.restype = ctypes.c_void_p
+            cdll.plegma_result_error.argtypes = [ctypes.c_void_p]
+            cdll.plegma_result_error.restype = ctypes.c_char_p
+            cdll.plegma_result_free.argtypes = [ctypes.c_void_p]
+            cdll.plegma_result_free.restype = None
+            return cdll, path
+        except OSError:
+            continue
+    return None
+
+
+class Plegma:
+    """Plegma (`plegma ref`), called in-process via a sibling `libplegma.so`/`.dylib` when present, or as a
+    subprocess otherwise. Implements the same context-manager and `many` interface as `Abpoa`, plus `star`
+    for aligning a whole region's alleles and unplaced fragments in one reference-anchored call."""
+
+    def __init__(self, exe='plegma', scores=SCORES, max_cells=None, threads=1, workdir=None, lib=None):
+        self.exe = exe
+        self.scores = scores
+        self.max_cells = max_cells
+        self.threads = max(1, int(threads))
+        self.workdir = workdir
+        self.lib = lib
+        self._cdll = None
+        self._lib_path = None
+        self.dir = None
+
+    def __enter__(self):
+        self.dir = tempfile.mkdtemp(prefix='realign.plegma.', dir=self.workdir)
+        loaded = _load_libplegma(self.exe, self.lib)
+        if loaded is not None:
+            self._cdll, self._lib_path = loaded
+        return self
+
+    def __exit__(self, *exc):
+        shutil.rmtree(self.dir, ignore_errors=True)
+        self.dir = None
+        self._cdll = None
+        self._lib_path = None
+        return False
+
+    def flags(self, max_cells=None):
+        """`plegma ref` flags for aligning with `self.scores` and optional self-pinning `max_cells`."""
+        mc = self.max_cells if max_cells is None else max_cells
+        out = ['ref', '-r', '1', '--preset', 'pgrealign', '--no-fallback', *self.scores.flags()]
+        if mc is not None and mc > 0:
+            out.extend(['--max-cells', str(int(mc))])
+        if self.threads > 1:
+            out.extend(['-t', str(self.threads)])
+        return out
+
+    def _run_lib(self, seqs, max_cells=None):
+        mc = self.max_cells if max_cells is None else max_cells
+        n = len(seqs)
+        raw = [s.encode('ascii') for s in seqs]
+        bufs = [ctypes.create_string_buffer(b, len(b)) if b else None for b in raw]
+        ptrs = (ctypes.POINTER(ctypes.c_uint8) * n)()
+        lens = (ctypes.c_size_t * n)()
+        for i, (b, buf) in enumerate(zip(raw, bufs)):
+            lens[i] = len(b)
+            if buf is not None:
+                ptrs[i] = ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8))
+        opts = _PlegmaRefOptions()
+        self._cdll.plegma_ref_options_init(ctypes.byref(opts))
+        opts.preset = 1  # PLEGMA_REF_PRESET_PGREALIGN
+        opts.match = self.scores.match
+        opts.mismatch = self.scores.mismatch
+        opts.gap_open1, opts.gap_open2 = self.scores.gap_open
+        opts.gap_extend1, opts.gap_extend2 = self.scores.gap_ext
+        opts.fallback = 0
+        opts.fragment_global = 1
+        opts.threads = self.threads
+        opts.max_memory = 0
+        opts.max_exact_cells = int(mc) if (mc is not None and mc > 0) else 0
+        res = self._cdll.plegma_ref_msa_ex(
+            n, ptrs, lens, 0, None, None, None, None, 0, None, 0, ctypes.byref(opts),
+        )
+        if not res:
+            raise AlignerFailed('plegma_ref_msa_ex returned NULL')
+        try:
+            err = self._cdll.plegma_result_error(res)
+            if err:
+                msg = err.decode('utf-8', errors='replace')
+                low = msg.lower()
+                if 'memory' in low or 'alloc' in low or 'oom' in low:
+                    raise ReservationRefused('plegma failed: %s' % msg)
+                raise AlignerFailed('plegma failed: %s' % msg)
+            parts = int(self._cdll.plegma_result_parts(res))
+            if parts != n:
+                raise AlignerFailed('plegma returned %d rows for %d sequences' % (parts, n))
+            rows = []
+            for i in range(parts):
+                ln = ctypes.c_size_t(0)
+                ptr = self._cdll.plegma_result_sequence(res, i, ctypes.byref(ln))
+                if not ptr or ln.value == 0:
+                    rows.append('')
+                else:
+                    rows.append(ctypes.string_at(ptr, ln.value).decode('ascii').upper())
+            return rows
+        finally:
+            self._cdll.plegma_result_free(res)
+
+    def _run_cli(self, groups, max_cells=None):
+        groups = list(groups)
+        if not groups:
+            return []
+        fas = [os.path.join(self.dir, 'in.%d.fa' % g) for g in range(len(groups))]
+        if len(groups) > 1 and max(map(len, fas)) >= LIST_PATH:
+            return [self._run_cli([seqs], max_cells=max_cells)[0] for seqs in groups]
+        for fa, (g, seqs) in zip(fas, enumerate(groups)):
+            with open(fa, 'w') as f:
+                for i, s in enumerate(seqs):
+                    f.write('>s%d_%d\n%s\n' % (g, i, s))
+        if len(fas) == 1:
+            source = fas
+        else:
+            list_path = os.path.join(self.dir, 'in.list')
+            with open(list_path, 'w') as f:
+                f.write(''.join(fa + '\n' for fa in fas))
+            source = ['-l', list_path]
+        out = os.path.join(self.dir, 'out.fa')
+        cmd = [self.exe, *self.flags(max_cells), *source]
+        try:
+            with open(out, 'w') as o:
+                subprocess.run(cmd, stdout=o, stderr=subprocess.PIPE, check=True)
+        except subprocess.CalledProcessError as e:
+            err = (e.stderr or b'').decode(errors='replace').strip()
+            if e.returncode < 0:
+                raise AlignerKilled('plegma was killed by signal %d: %s' % (-e.returncode, err[-300:]))
+            low = err.lower()
+            failed = ReservationRefused if ('posix_memalign fail' in low or 'mmap fail' in low or 'out of memory' in low) else AlignerFailed
+            raise failed('plegma exited with %d: %s' % (e.returncode, err[-300:]))
+        rows = read_fasta_rows(out)
+        n = sum(len(seqs) for seqs in groups)
+        try:
+            if len(rows) != n:
+                raise KeyError
+            return [[rows['s%d_%d' % (g, i)].upper() for i in range(len(seqs))] for g, seqs in enumerate(groups)]
+        except KeyError:
+            raise AlignerFailed('plegma returned %d rows for %d sequences' % (len(rows), n))
+
+    def star(self, seqs, max_cells=None):
+        """Align `seqs[1:]` to reference `seqs[0]` and merge their insertion slots in one call."""
+        seqs = list(seqs)
+        if not seqs:
+            return []
+        if self._cdll is not None:
+            return self._run_lib(seqs, max_cells=max_cells)
+        return self._run_cli([seqs], max_cells=max_cells)[0]
+
+    def __call__(self, seqs, banded=False, seeded=False):
+        return self.star(seqs, max_cells=self.max_cells)
+
+    def many(self, groups, banded=False, seeded=False):
+        groups = list(groups)
+        if not groups:
+            return []
+        if self._cdll is not None:
+            return [self._run_lib(seqs, max_cells=self.max_cells) for seqs in groups]
+        return self._run_cli(groups, max_cells=self.max_cells)
 
 
 def align_many(align, groups, banded=False):
@@ -680,20 +917,34 @@ def star_msa(alleles, fragments=(), align=None, centre=None, k=K, max_cells=None
             unplaced.append(fid)
     big = set() if max_cells is None else {m for m in names + unplaced if seq[m] != cseq and seq[m] and cseq
                                            and len(cseq) * len(seq[m]) > max_cells}
-    # the alignments to the centre that are run unbanded, each distinct sequence's once, in one run of the aligner
-    unbanded = list(dict.fromkeys(seq[m] for m in names + unplaced
-                                  if m not in big and seq[m] and cseq and seq[m] != cseq))
-    aligned = dict(zip(unbanded, align_many(align, [[cseq, s] for s in unbanded])))
-    pairs, seeded, refined = collections.OrderedDict(), 0, 0
-    for m in names + unplaced:
-        if m in big:
-            pairs[m], kept, better = long_pair(cseq, seq[m], align, max_cells, scores)
-            seeded, refined = seeded + kept, refined + better
-        elif seq[m] in aligned:
-            pairs[m] = _pair(cseq, seq[m], aligned[seq[m]])
+    if hasattr(align, 'star') and cseq:
+        others = list(dict.fromkeys(seq[m] for m in names + unplaced if seq[m] and seq[m] != cseq))
+        if not others:
+            width = len(cseq)
+            row_of = {cseq: cseq}
         else:
-            pairs[m] = align_pair(cseq, seq[m], align)      # the centre's own sequence, or an empty one
-    rows, slot_alignments = star_merge(cseq, pairs, align)
+            aligned_rows = align.star([cseq] + others, max_cells=max_cells)
+            if len(aligned_rows) != 1 + len(others):
+                raise AlignerFailed('aligner returned %d rows for %d sequences' % (len(aligned_rows), 1 + len(others)))
+            width = len(aligned_rows[0])
+            row_of = dict(zip([cseq] + others, aligned_rows))
+        rows = {m: row_of[seq[m]] if seq[m] else '-' * width for m in names + unplaced}
+        slot_alignments, seeded, refined = 0, len(big), 0
+    else:
+        # the alignments to the centre that are run unbanded, each distinct sequence's once, in one run of the aligner
+        unbanded = list(dict.fromkeys(seq[m] for m in names + unplaced
+                                      if m not in big and seq[m] and cseq and seq[m] != cseq))
+        aligned = dict(zip(unbanded, align_many(align, [[cseq, s] for s in unbanded])))
+        pairs, seeded, refined = collections.OrderedDict(), 0, 0
+        for m in names + unplaced:
+            if m in big:
+                pairs[m], kept, better = long_pair(cseq, seq[m], align, max_cells, scores)
+                seeded, refined = seeded + kept, refined + better
+            elif seq[m] in aligned:
+                pairs[m] = _pair(cseq, seq[m], aligned[seq[m]])
+            else:
+                pairs[m] = align_pair(cseq, seq[m], align)      # the centre's own sequence, or an empty one
+        rows, slot_alignments = star_merge(cseq, pairs, align)
     for fid, side in exact:
         rows[fid] = place_fragment(orig[fid], side, found, rows)
     rows = drop_gap_columns(rows)

@@ -104,6 +104,15 @@ def any_pair_bytes(lengths, max_cells, page=PAGE):
     return worst
 
 
+def plegma_bytes(n, m, max_cells=None, threads=1):
+    """Conservative memory estimate, in bytes, for one `plegma ref` pair of lengths `n` and `m`.
+    Oversized pairs (`n * m > max_cells`) self-pin into windows bounded by `max_cells`."""
+    cells = n * m
+    if max_cells is not None and cells > max_cells:
+        cells = max_cells
+    return 16 * cells
+
+
 def default_gb():
     """Half the machine's physical memory, in GB: the default budget."""
     return os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 2 / GB

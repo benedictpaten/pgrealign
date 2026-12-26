@@ -40,7 +40,8 @@ def _write_json(path, obj):
 def run_contig(gbz, contig, targets, out_dir, jobs=1, threads=4, vg=None, abpoa='abpoa', ref_sample='CHM13',
                drop_samples=None, scores=SCORES, max_cells=realign.MAX_CELLS, max_internal_bp=200000,
                id_start=None, do_qc=True, max_memory=None, log=print, min_share=realign.MIN_SHARE, centre='ref',
-               max_work=realign.MAX_WORK, max_excess=realign.MAX_EXCESS):
+               max_work=realign.MAX_WORK, max_excess=realign.MAX_EXCESS, aligner='abpoa', plegma='plegma',
+               aligner_threads=1):
     """Run every stage for `contig` (see the module docstring). `drop_samples` None means prepare's
     default, and `max_memory` None means memory.default_gb(). Returns {stage: summary} for the stages
     it ran, and the contig's node-id range."""
@@ -49,7 +50,10 @@ def run_contig(gbz, contig, targets, out_dir, jobs=1, threads=4, vg=None, abpoa=
     d = os.path.join(out_dir, contig)
     os.makedirs(d, exist_ok=True)
     drop = prepare.DROP_SAMPLES if drop_samples is None else tuple(drop_samples)
-    vg_tool, abpoa_tool = {'vg': vg}, {'abpoa': abpoa}
+    vg_tool = {'vg': vg}
+    aligner_tool = {'plegma': plegma} if aligner == 'plegma' else {'abpoa': abpoa}
+    aligner_params = ({'aligner': aligner, **({'aligner_threads': aligner_threads} if aligner_threads != 1 else {})}
+                      if aligner != 'abpoa' else {})
     out = {}
 
     log('[%s] prepare' % contig)
@@ -88,12 +92,13 @@ def run_contig(gbz, contig, targets, out_dir, jobs=1, threads=4, vg=None, abpoa=
         t = time.time()
         s = realign.run(os.path.join(ex, 'packages.jsonl.gz'), msas, jobs=jobs, max_memory=max_memory, abpoa=abpoa,
                         max_cells=max_cells, scores=scores, min_share=min_share, centre=centre, max_work=max_work,
-                        max_excess=max_excess)
+                        max_excess=max_excess, aligner=aligner, plegma=plegma, aligner_threads=aligner_threads)
         provenance.write_manifest(msas, 'realign', {'packages': os.path.join(ex, 'packages.jsonl.gz')},
                                   {'method': 'medoid_star', 'scores': ' '.join(scores.flags()),
                                    'max_cells': max_cells, 'max_memory': max_memory, 'min_share': min_share,
-                                   'centre': centre, 'max_work': max_work, 'max_excess': max_excess},
-                                  tools=abpoa_tool, extra={'summary': s}, started=t)
+                                   'centre': centre, 'max_work': max_work, 'max_excess': max_excess,
+                                   **aligner_params},
+                                  tools=aligner_tool, extra={'summary': s}, started=t)
         out['realign'] = s
 
     rgbz = os.path.join(d, contig + '.realigned.gbz')
@@ -126,11 +131,12 @@ def run_contig(gbz, contig, targets, out_dir, jobs=1, threads=4, vg=None, abpoa=
         log('[%s] qc' % contig)
         t = time.time()
         s = qc.run(ex, msas, q, jobs=jobs, abpoa=abpoa, scores=scores, ref_sample=ref_sample, max_cells=max_cells,
-                   graph=cgbz, vg=vg, threads=threads, max_memory=max_memory)
+                   graph=cgbz, vg=vg, threads=threads, max_memory=max_memory,
+                   aligner=aligner, plegma=plegma, aligner_threads=aligner_threads)
         provenance.write_manifest(q, 'qc', {'msas': msas, 'graph': cgbz},
                                   {'extract': ex, 'scores': ' '.join(scores.flags()), 'max_cells': max_cells,
-                                   'max_memory': max_memory},
-                                  tools={**abpoa_tool, **vg_tool}, extra={'summary': s}, started=t)
+                                   'max_memory': max_memory, **aligner_params},
+                                  tools={**aligner_tool, **vg_tool}, extra={'summary': s}, started=t)
         out['qc'] = s
 
     out['id_range'] = list(merge.node_range(rgbz, find_vg(vg)))
